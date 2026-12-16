@@ -139,7 +139,9 @@
   } catch (e) {}
 
   let adminEventSource = null;
+  let adminPollInterval = null;
   let studentCmdSource = null;
+  let studentPollInterval = null;
 
   /* ========================================================================
      1. ULTRA-RELIABLE HTTPS CLOUD RELAY (WORKS ON ALL 4G/5G/WI-FI PHONES!)
@@ -169,19 +171,51 @@
     }).catch(() => {});
   }
 
+  async function pollAdminScoresOnce() {
+    const statusEl = document.getElementById("admin-peer-status");
+    try {
+      const res = await fetch(`${NTFY_BASE}/${scoreTopic(adminRoomCode)}/json?poll=1&since=12h`, { cache: "no-store" });
+      if (!res.ok) return;
+      if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED";
+      const text = await res.text();
+      if (!text.trim()) return;
+      const lines = text.trim().split("\n");
+      let updated = false;
+      lines.forEach((line) => {
+        try {
+          const outer = JSON.parse(line);
+          if (outer && outer.event === "message" && outer.message) {
+            const payload = JSON.parse(outer.message);
+            const verdict = ingestStudentScore(payload, true);
+            if (verdict.ok) updated = true;
+            else if (payload.deviceId) {
+              broadcastAdminCommand({ action: "REJECT_DEVICE", targetDevice: payload.deviceId, reason: verdict.reason });
+            }
+          }
+        } catch (e) {}
+      });
+      if (updated && IS_ADMIN && state.adminView === "dashboard") renderAll();
+    } catch (e) {
+      if (statusEl) statusEl.textContent = "🟡 RETRYING...";
+    }
+  }
+
   function startAdminListener() {
     const codeEl = document.getElementById("admin-room-code");
     const statusEl = document.getElementById("admin-peer-status");
     if (codeEl) codeEl.textContent = adminRoomCode;
     if (statusEl) statusEl.textContent = "CONNECTING...";
 
-    if (adminEventSource) {
-      try { adminEventSource.close(); } catch (e) {}
-    }
+    if (adminEventSource) { try { adminEventSource.close(); } catch (e) {} }
+    if (adminPollInterval) { clearInterval(adminPollInterval); }
 
+    // 1) Immediate + periodic HTTPS polling (100% immune to SSE/WebRTC firewalls!)
+    pollAdminScoresOnce();
+    adminPollInterval = setInterval(pollAdminScoresOnce, 3000);
+
+    // 2) Also open SSE stream for sub-second instant updates when supported
     const topic = scoreTopic(adminRoomCode);
     try {
-      // since=all replays recent classroom scores even if Admin refreshed the page!
       adminEventSource = new EventSource(`${NTFY_BASE}/${topic}/sse?since=12h`);
       adminEventSource.onopen = () => {
         if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED";
@@ -193,30 +227,44 @@
             const payload = JSON.parse(outer.message);
             const verdict = ingestStudentScore(payload);
             if (!verdict.ok && payload.deviceId) {
-              broadcastAdminCommand({
-                action: "REJECT_DEVICE",
-                targetDevice: payload.deviceId,
-                reason: verdict.reason
-              });
+              broadcastAdminCommand({ action: "REJECT_DEVICE", targetDevice: payload.deviceId, reason: verdict.reason });
             }
           }
         } catch (e) {}
       };
-      adminEventSource.onerror = () => {
-        if (statusEl) statusEl.textContent = "🟡 RECONNECTING...";
-      };
-    } catch (e) {
-      if (statusEl) statusEl.textContent = "LOCAL MODE";
-    }
+    } catch (e) {}
+  }
+
+  async function pollStudentCmdOnce() {
+    if (IS_ADMIN || !state.roomCode) return;
+    try {
+      const res = await fetch(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/json?poll=1&since=1h`, { cache: "no-store" });
+      if (!res.ok) return;
+      setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
+      const text = await res.text();
+      if (!text.trim()) return;
+      const lines = text.trim().split("\n");
+      lines.forEach((line) => {
+        try {
+          const outer = JSON.parse(line);
+          if (outer && outer.event === "message" && outer.message) {
+            handleAdminCommandOnStudent(JSON.parse(outer.message));
+          }
+        } catch (e) {}
+      });
+    } catch (e) {}
   }
 
   function startStudentCmdListener() {
     if (IS_ADMIN || !state.roomCode) return;
-    if (studentCmdSource) {
-      try { studentCmdSource.close(); } catch (e) {}
-    }
+    if (studentCmdSource) { try { studentCmdSource.close(); } catch (e) {} }
+    if (studentPollInterval) { clearInterval(studentPollInterval); }
+
+    pollStudentCmdOnce();
+    studentPollInterval = setInterval(pollStudentCmdOnce, 4000);
+
     try {
-      studentCmdSource = new EventSource(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/sse?since=1h`);
+      studentCmdSource = new EventSource(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/sse?since=10m`);
       studentCmdSource.onopen = () => {
         setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
       };
@@ -258,7 +306,7 @@
     };
   }
 
-  function ingestStudentScore(p) {
+  function ingestStudentScore(p, silentRender) {
     const expectedSig = signPayload(p, adminRoomCode);
     if (p.sig && p.sig !== expectedSig) {
       securityAlerts.unshift(`🛡 TAMPER BLOCKED: Forged packet rejected for ${p.team || "Unknown"}`);
@@ -313,7 +361,7 @@
       ts: p.ts || Date.now()
     };
     try { localStorage.setItem(ADMIN_SCORES_KEY, JSON.stringify(adminScoresMap)); } catch (e) {}
-    if (IS_ADMIN && state.adminView === "dashboard") renderAll();
+    if (!silentRender && IS_ADMIN && state.adminView === "dashboard") renderAll();
     return { ok: true };
   }
 
