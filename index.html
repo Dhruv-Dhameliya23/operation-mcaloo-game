@@ -8,22 +8,20 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700;800&family=Playfair+Display:wght@700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
-  <!-- PeerJS for Zero-Server Automatic Student-to-Admin Top 60 Live Sync on GitHub Pages -->
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body class="role-student">
   <div class="ambient-orb orb-gold" aria-hidden="true"></div>
   <div class="ambient-orb orb-crimson" aria-hidden="true"></div>
 
   <!-- ====================================================================
-       STUDENT TOP BAR (Clean, Anti-Cheat — Zero Admin / Skip Buttons!)
+       STUDENT TOP BAR (Clean, Anti-Cheat + Room Code Button)
        ==================================================================== -->
   <header id="student-topbar" class="topbar">
     <div class="brand-group">
       <span class="brand-pulse"></span>
       <div>
         <h1 class="brand-title">Operation McAloo: <span class="text-gold">Executive War Room</span></h1>
-        <p class="brand-sub">Student Arena · Auto-Synced to Professor's Top 60 Dashboard</p>
+        <p class="brand-sub">Student Arena · Live HTTPS Auto-Sync to Top 60</p>
       </div>
     </div>
 
@@ -32,9 +30,12 @@
         <span class="chip-lbl">PLAYER:</span>
         <span id="student-name-display" class="mono text-gold">Not Signed In</span>
       </div>
+      <button id="btn-student-room" class="btn-ui" style="padding:7px 12px; font-size:11.5px;" title="Enter or change Classroom Room Code">
+        🔑 Room: <span id="student-room-label" class="mono text-gold">NONE</span>
+      </button>
       <div class="sync-badge" id="student-sync-badge">
         <span class="sync-dot"></span>
-        <span id="student-sync-text">AUTO-SYNC READY</span>
+        <span id="student-sync-text">READY</span>
       </div>
       <div class="timer-widget">
         <span class="timer-dot"></span>
@@ -44,31 +45,44 @@
   </header>
 
   <!-- ====================================================================
-       ADMIN TOP BAR (Shown ONLY on ?mode=admin)
+       ADMIN TOP BAR (Password-Protected: 2523921 · Live Timer + Top 60)
        ==================================================================== -->
   <header id="admin-topbar" class="topbar admin-bar" hidden>
     <div class="brand-group">
       <span class="brand-pulse"></span>
       <div>
-        <h1 class="brand-title">Operation McAloo <span class="admin-pill">ADMIN CONTROL</span></h1>
-        <p class="brand-sub">Live Top 60 Classroom Dashboard · Anti-Cheat Auto-Sync</p>
+        <h1 class="brand-title">Operation McAloo <span class="admin-pill">ADMIN</span></h1>
+        <p class="brand-sub">Live Top 60 · Anti-Cheat Device Lock</p>
       </div>
     </div>
 
     <div class="admin-nav-group">
-      <button id="adm-tab-dash" class="btn-ui btn-tab active" data-admin-view="dashboard">🏆 Live Top 60 Dashboard</button>
-      <button id="adm-tab-sim" class="btn-ui btn-tab" data-admin-view="demo">🎮 Teacher Demo Mode</button>
+      <button id="adm-tab-dash" class="btn-ui btn-tab active" data-admin-view="dashboard">🏆 Top 60 Live</button>
+      <button id="adm-tab-sim" class="btn-ui btn-tab" data-admin-view="demo">🎮 Demo Mode</button>
+      <button id="btn-adm-act1" class="btn-ui" style="padding:7px 10px; font-size:11.5px;" data-admin-act="1" hidden>Act I</button>
+      <button id="btn-adm-act2" class="btn-ui" style="padding:7px 10px; font-size:11.5px;" data-admin-act="2" hidden>Act II</button>
+      <button id="btn-adm-replay" class="btn-ui" style="padding:7px 10px; font-size:11.5px;" data-admin-act="3" hidden>Replay</button>
     </div>
 
     <div class="admin-right-group">
-      <div class="room-chip" title="Live Classroom Auto-Sync Room Code">
+      <!-- ADMIN LIVE CLASSROOM TIMER CONTROLS -->
+      <div class="timer-widget" title="Controls live countdown for ALL students in room">
+        <span class="timer-dot" id="admin-timer-dot"></span>
+        <span id="admin-timer-display" class="timer-val">30:00</span>
+        <button id="btn-adm-timer-toggle" class="btn-ui btn-emerald" style="padding:4px 9px; font-size:11px;">▶ Start</button>
+        <button id="btn-adm-timer-add1" class="btn-ui" style="padding:4px 8px; font-size:11px;">+1m</button>
+        <button id="btn-adm-timer-add5" class="btn-ui" style="padding:4px 8px; font-size:11px;">+5m</button>
+        <button id="btn-adm-timer-reset" class="btn-ui" style="padding:4px 8px; font-size:11px;">↻30m</button>
+      </div>
+
+      <div class="room-chip">
         <span class="chip-lbl">ROOM:</span>
         <span id="admin-room-code" class="mono text-gold">----</span>
-        <span id="admin-peer-status" class="peer-pill">CONNECTING...</span>
+        <span id="admin-peer-status" class="peer-pill">CONNECTING</span>
       </div>
-      <button id="btn-copy-student-link" class="btn-ui btn-gold">📋 Copy Student Link</button>
-      <button id="btn-host-unlock" class="btn-ui btn-secondary" title="Allow jumping to any phase in Teacher Demo Mode">🔓 Unlock: OFF</button>
-      <button id="btn-reset-sim" class="btn-ui btn-danger">↻ Reset Demo</button>
+      <button id="btn-copy-student-link" class="btn-ui btn-gold" style="padding:8px 12px; font-size:12px;">📋 Copy Link</button>
+      <button id="btn-host-unlock" class="btn-ui btn-secondary" style="padding:8px 10px; font-size:11.5px;">🔓 Unlock: OFF</button>
+      <button id="btn-reset-sim" class="btn-ui btn-danger" style="padding:8px 10px; font-size:11.5px;">↻ Reset</button>
     </div>
   </header>
 
