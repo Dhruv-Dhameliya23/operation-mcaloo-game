@@ -167,6 +167,13 @@
   function cmdTopic(code) {
     return `mcaloo26/${cleanRoom(code)}/cmd`;
   }
+  function presenceTopic(code) {
+    return `mcaloo26/${cleanRoom(code)}/presence`;
+  }
+
+  let roomVerifiedByAdmin = false;
+  let roomVerifyTimer = null;
+  let adminHeartbeatTimer = null;
 
   function getStudentJoinUrl() {
     const u = new URL(window.location.href);
@@ -188,18 +195,26 @@
     const clientId = `mcaloo_${IS_ADMIN ? "adm" : "stu"}_${Math.random().toString(16).slice(2, 10)}`;
 
     try {
-      mqttClient = window.mqtt.connect(url, {
+      const opts = {
         clientId,
         clean: true,
         connectTimeout: 8000,
         reconnectPeriod: 3000,
-        keepalive: 30
-      });
+        keepalive: 25
+      };
+      if (IS_ADMIN) {
+        opts.will = {
+          topic: presenceTopic(rm),
+          payload: JSON.stringify({ online: false, room: rm, ts: Date.now() }),
+          qos: 0,
+          retain: true
+        };
+      }
+      mqttClient = window.mqtt.connect(url, opts);
 
       mqttClient.on("connect", () => {
         mqttConnected = true;
         if (typeof onConnectedCb === "function") onConnectedCb();
-        // Flush any queued messages
         while (pendingQueue.length > 0) {
           const item = pendingQueue.shift();
           try { mqttClient.publish(item.topic, item.body, { qos: 0, retain: item.retain }); } catch (e) {}
@@ -214,8 +229,20 @@
           if (IS_ADMIN && adminAuthenticated && topic.includes("/scores/")) {
             const verdict = ingestStudentScore(payload, true);
             if (verdict.changed && state.adminView === "dashboard") updateAdminTableOnly();
-            if (!verdict.ok && payload.deviceId) {
+            if (verdict.ok && payload.deviceId) {
+              broadcastAdminCommand({ action: "SCORE_ACK", targetDevice: payload.deviceId, tasksDone: payload.tasksDone || 0 });
+            } else if (!verdict.ok && payload.deviceId) {
               broadcastAdminCommand({ action: "REJECT_DEVICE", targetDevice: payload.deviceId, reason: verdict.reason });
+            }
+          } else if (!IS_ADMIN && topic.endsWith("/presence")) {
+            if (payload && payload.online === true && cleanRoom(payload.room) === cleanRoom(state.roomCode)) {
+              roomVerifiedByAdmin = true;
+              clearTimeout(roomVerifyTimer);
+              setStudentSyncBadge(`🟢 ADMIN LIVE (${state.roomCode})`, true);
+              if (state.signedIn) autoSendToAdmin(null);
+            } else if (payload && payload.online === false) {
+              roomVerifiedByAdmin = false;
+              setStudentSyncBadge("🔴 ADMIN OFFLINE", false);
             }
           } else if (!IS_ADMIN && topic.endsWith("/cmd")) {
             handleAdminCommandOnStudent(payload);
@@ -261,25 +288,44 @@
     const statusEl = document.getElementById("admin-peer-status");
     if (codeEl) codeEl.textContent = adminRoomCode;
     if (statusEl) statusEl.textContent = "CONNECTING...";
+    if (adminHeartbeatTimer) { clearInterval(adminHeartbeatTimer); adminHeartbeatTimer = null; }
 
     connectMqtt(adminRoomCode, () => {
-      if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED";
+      if (statusEl) statusEl.textContent = "🟢 LIVE HOSTING";
       mqttClient.subscribe(scoreWildcard(adminRoomCode), { qos: 0 });
+      // Publish real retained presence beacon so students can verify this room exists!
+      const publishPresence = () => {
+        mqttPublishSafe(presenceTopic(adminRoomCode), { online: true, room: adminRoomCode, ts: Date.now() }, true);
+      };
+      publishPresence();
+      adminHeartbeatTimer = setInterval(publishPresence, 15000);
     });
   }
 
   function startStudentCmdListener() {
     if (IS_ADMIN || !state.roomCode) return;
-    setStudentSyncBadge("CONNECTING...", false);
+    roomVerifiedByAdmin = false;
+    clearTimeout(roomVerifyTimer);
+    setStudentSyncBadge(`⏳ VERIFYING ${state.roomCode}...`, false);
+
     connectMqtt(state.roomCode, () => {
-      setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
+      mqttClient.subscribe(presenceTopic(state.roomCode), { qos: 0 });
       mqttClient.subscribe(cmdTopic(state.roomCode), { qos: 0 });
+      // Honest check: if no real Admin presence arrives within 5 seconds, tell the student!
+      roomVerifyTimer = setTimeout(() => {
+        if (!roomVerifiedByAdmin) {
+          setStudentSyncBadge(`❌ ROOM ${state.roomCode} NOT FOUND`, false);
+          showToast(`Room "${state.roomCode}" not found or Admin is not online!`);
+        }
+      }, 5000);
     });
   }
 
   function handleAdminCommandOnStudent(cmd) {
     if (!cmd) return;
-    if (cmd.action === "TIMER_SYNC") {
+    if (cmd.action === "SCORE_ACK" && cmd.targetDevice === MY_DEVICE_ID) {
+      setStudentSyncBadge(`🟢 VERIFIED BY ADMIN (${cmd.tasksDone}/8)`, true);
+    } else if (cmd.action === "TIMER_SYNC") {
       if (typeof cmd.timerSec === "number") state.timerSec = Math.max(0, cmd.timerSec);
       if (typeof cmd.timerRunning === "boolean") state.timerRunning = cmd.timerRunning;
       updateTimerUI();
@@ -423,12 +469,14 @@
       return;
     }
     const topic = studentScoreTopic(state.roomCode, state.rollNo || state.studentName);
-    const sent = mqttPublishSafe(topic, payload, true);
-    if (sent) setStudentSyncBadge(`🟢 SYNCED (${state.roomCode})`, true);
-    else {
-      setStudentSyncBadge("CONNECTING...", false);
+    if (!roomVerifiedByAdmin) {
+      setStudentSyncBadge(`⏳ WAITING FOR ADMIN (${state.roomCode})`, false);
+      mqttPublishSafe(topic, payload, true);
       if (!mqttClient) startStudentCmdListener();
+      return;
     }
+    setStudentSyncBadge("⏳ SENDING TO ADMIN...", false);
+    mqttPublishSafe(topic, payload, true);
   }
 
   function saveStudentLocal() {
@@ -646,7 +694,7 @@
             <td class="mono" style="font-size:10.5px; color:#34d399;">🔒 ${esc(r.deviceId || "LOCKED")}</td>
             <td style="font-size:11.5px;">${esc(r.endingTitle)}</td>
           </tr>`).join("")
-      : `<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--muted);">Waiting for students to join Room <strong class="text-gold">${esc(adminRoomCode)}</strong>. Click <strong>🧪 Test Live Sync</strong> above to verify!</td></tr>`;
+      : `<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--muted);">Waiting for real students to join Room <strong class="text-gold">${esc(adminRoomCode)}</strong>. Scores appear here live as soon as students join and complete tasks.</td></tr>`;
 
     return { count: rows.length, podiumHtml, alertsHtml, tbodyHtml };
   }
@@ -689,7 +737,6 @@
           <div style="display:flex; gap:9px; margin-top:12px; flex-wrap:wrap;">
             <button class="btn-ui btn-gold" data-dash-action="copy">📋 Copy Student Link</button>
             <button class="btn-ui btn-emerald" data-dash-action="csv">⬇ Export Top 60 CSV</button>
-            <button class="btn-ui" data-dash-action="test-sync">🧪 Test Live Sync</button>
             <button class="btn-ui" data-dash-action="new-room">🔄 New Room Code</button>
             <button class="btn-ui btn-danger" data-dash-action="clear">🗑 Clear Class</button>
           </div>
@@ -1131,16 +1178,6 @@
         renderAll();
         startAdminListener();
         showToast(`New Room Created: ${adminRoomCode}`);
-      } else if (act === "test-sync") {
-        const testP = {
-          studentId: "TestStudent-001", team: "Test Student (001)", rollNo: "001",
-          deviceId: "DEV-TESTSYNC", tasksDone: 1, status: "Task 1/8 Done (+₹20 Cr)",
-          profit: 20.0, revenue: 45.0, share: 8, trust: 38, ife: 2.86, efe: 0, cpm: 0,
-          endingTitle: "In Progress", ts: Date.now()
-        };
-        testP.sig = signPayload(testP, adminRoomCode);
-        const sent = mqttPublishSafe(studentScoreTopic(adminRoomCode, "001"), testP, true);
-        showToast(sent ? "🧪 Test packet sent over Live WebSocket! Watch table..." : "⏳ Connecting to broker — test queued...");
       } else if (act === "csv") {
         const rows = getSortedTop60();
         const header = "Rank,Student,Tasks Done,Net Profit (Rs Cr),Revenue (Rs Cr),Share %,Trust %,IFE,EFE,CPM,Device ID,Ending\n";
