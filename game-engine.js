@@ -1,6 +1,6 @@
 /* ==========================================================================
-   OPERATION McALOO: 30-MINUTE EXECUTIVE WAR ROOM — HTTPS CLOUD RELAY EDITION
-   100% Mobile/Wi-Fi Reliable Auto-Sync (ntfy.sh HTTPS SSE + BroadcastChannel)
+   OPERATION McALOO: 30-MINUTE EXECUTIVE WAR ROOM — STABILITY & SYNC EDITION
+   Zero-Crash DOM · Reliable ntfy.sh HTTPS Relay (No Re-Render Thrashing)
    Admin Passcode (2523921) · Device-Binding Anti-Cheat · Live Admin Timer
    ========================================================================== */
 
@@ -14,15 +14,15 @@
   const IS_ADMIN = params.get("mode") === "admin" || params.get("mode") === "dashboard";
   const URL_ROOM = (params.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 
-  const STUDENT_STATE_KEY = "mcaloo-student-state-v4";
+  const STUDENT_STATE_KEY = "mcaloo-student-state-v5";
   const STUDENT_DEVICE_KEY = "mcaloo-device-fingerprint-v1";
-  const ADMIN_ROOM_KEY = "mcaloo-admin-room-v4";
-  const ADMIN_SCORES_KEY = "mcaloo-admin-top60-v4";
+  const ADMIN_ROOM_KEY = "mcaloo-admin-room-v5";
+  const ADMIN_SCORES_KEY = "mcaloo-admin-top60-v5";
   const ADMIN_AUTH_KEY = "mcaloo-admin-unlocked-v1";
   const ADMIN_PASSCODE = "2523921";
 
   const NTFY_BASE = "https://ntfy.sh";
-  const LOCAL_BC = "BroadcastChannel" in window ? new BroadcastChannel("mcaloo-local-sync-v4") : null;
+  const LOCAL_BC = "BroadcastChannel" in window ? new BroadcastChannel("mcaloo-local-sync-v5") : null;
 
   function generateRoomCode() {
     const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -38,9 +38,8 @@
     const raw = [
       navigator.userAgent || "",
       navigator.language || "",
-      screen.width + "x" + screen.height + "x" + screen.colorDepth,
+      screen.width + "x" + screen.height,
       Intl.DateTimeFormat().resolvedOptions().timeZone || "",
-      navigator.hardwareConcurrency || 0,
       Math.random().toString(36).slice(2, 10)
     ].join("|");
     let h = 2166136261;
@@ -54,14 +53,16 @@
   }
 
   function signPayload(p, room) {
-    const raw = `${p.studentId}|${p.deviceId}|${p.tasksDone}|${p.profit}|${p.trust}|${room}|MCALOO-SEC-2523921`;
+    const rm = String(room || "").toUpperCase().trim();
+    const raw = `${p.studentId}|${p.deviceId}|${p.tasksDone}|${Number(p.profit).toFixed(1)}|${Math.round(p.trust)}|${rm}|MCALOO-SEC-2523921`;
     let h = 5381;
     for (let i = 0; i < raw.length; i++) h = ((h << 5) + h) ^ raw.charCodeAt(i);
     return (h >>> 0).toString(36).toUpperCase();
   }
 
   const MY_DEVICE_ID = getOrCreateDeviceId();
-  let adminAuthenticated = sessionStorage.getItem(ADMIN_AUTH_KEY) === "1";
+  let adminAuthenticated = false;
+  try { adminAuthenticated = sessionStorage.getItem(ADMIN_AUTH_KEY) === "1"; } catch (e) {}
   let securityAlerts = [];
 
   function createFreshState() {
@@ -84,7 +85,7 @@
       hostUnlock: false,
       adminView: "dashboard",
       timerSec: 1800,
-      timerRunning: false, // Admin controls Start/Pause!
+      timerRunning: false,
       replayScrubIdx: 0,
       replayTab: "critique",
 
@@ -129,8 +130,12 @@
   }
 
   let state = createFreshState();
-  let adminRoomCode = localStorage.getItem(ADMIN_ROOM_KEY) || generateRoomCode();
-  localStorage.setItem(ADMIN_ROOM_KEY, adminRoomCode);
+  let adminRoomCode = "";
+  try { adminRoomCode = (localStorage.getItem(ADMIN_ROOM_KEY) || "").toUpperCase(); } catch (e) {}
+  if (!adminRoomCode) {
+    adminRoomCode = generateRoomCode();
+    try { localStorage.setItem(ADMIN_ROOM_KEY, adminRoomCode); } catch (e) {}
+  }
 
   let adminScoresMap = {};
   try {
@@ -139,18 +144,20 @@
   } catch (e) {}
 
   let adminEventSource = null;
-  let adminPollInterval = null;
+  let adminPollTimer = null;
+  let lastAdminMsgTime = 0;
   let studentCmdSource = null;
-  let studentPollInterval = null;
+  let studentPollTimer = null;
+  let lastCmdTime = 0;
 
   /* ========================================================================
-     1. ULTRA-RELIABLE HTTPS CLOUD RELAY (WORKS ON ALL 4G/5G/WI-FI PHONES!)
+     1. RELIABLE HTTPS CLOUD RELAY (ZERO DOM THRASHING, ZERO RATE-LIMITS)
      ======================================================================== */
   function scoreTopic(code) {
-    return `mcaloo26-scores-${String(code || "").toLowerCase()}`;
+    return `mcaloo26-s-${String(code || "").toLowerCase().replace(/[^a-z0-9]/g, "")}`;
   }
   function cmdTopic(code) {
-    return `mcaloo26-cmd-${String(code || "").toLowerCase()}`;
+    return `mcaloo26-c-${String(code || "").toLowerCase().replace(/[^a-z0-9]/g, "")}`;
   }
 
   function getStudentJoinUrl() {
@@ -161,42 +168,46 @@
   }
 
   function broadcastAdminCommand(cmdObj) {
-    const body = JSON.stringify({ ...cmdObj, room: adminRoomCode, ts: Date.now() });
+    const payload = { ...cmdObj, room: adminRoomCode, ts: Date.now() };
+    const body = JSON.stringify(payload);
     if (LOCAL_BC) {
-      try { LOCAL_BC.postMessage({ type: "ADMIN_CMD", payload: JSON.parse(body) }); } catch (e) {}
+      try { LOCAL_BC.postMessage({ type: "ADMIN_CMD", payload }); } catch (e) {}
     }
-    fetch(`${NTFY_BASE}/${cmdTopic(adminRoomCode)}`, {
-      method: "POST",
-      body
-    }).catch(() => {});
+    fetch(`${NTFY_BASE}/${cmdTopic(adminRoomCode)}`, { method: "POST", body }).catch(() => {});
   }
 
   async function pollAdminScoresOnce() {
+    if (!IS_ADMIN || !adminAuthenticated) return;
     const statusEl = document.getElementById("admin-peer-status");
+    const sinceParam = lastAdminMsgTime > 0 ? String(lastAdminMsgTime) : "12h";
     try {
-      const res = await fetch(`${NTFY_BASE}/${scoreTopic(adminRoomCode)}/json?poll=1&since=12h`, { cache: "no-store" });
+      const res = await fetch(`${NTFY_BASE}/${scoreTopic(adminRoomCode)}/json?poll=1&since=${sinceParam}`, { cache: "no-store" });
       if (!res.ok) return;
       if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED";
       const text = await res.text();
       if (!text.trim()) return;
-      const lines = text.trim().split("\n");
-      let updated = false;
-      lines.forEach((line) => {
+      let anyChanged = false;
+      text.trim().split("\n").forEach((line) => {
         try {
           const outer = JSON.parse(line);
+          if (outer && typeof outer.time === "number" && outer.time >= lastAdminMsgTime) {
+            lastAdminMsgTime = outer.time + 1;
+          }
           if (outer && outer.event === "message" && outer.message) {
             const payload = JSON.parse(outer.message);
             const verdict = ingestStudentScore(payload, true);
-            if (verdict.ok) updated = true;
-            else if (payload.deviceId) {
+            if (verdict.changed) anyChanged = true;
+            if (!verdict.ok && payload.deviceId) {
               broadcastAdminCommand({ action: "REJECT_DEVICE", targetDevice: payload.deviceId, reason: verdict.reason });
             }
           }
         } catch (e) {}
       });
-      if (updated && IS_ADMIN && state.adminView === "dashboard") renderAll();
+      if (anyChanged && state.adminView === "dashboard") {
+        updateAdminTableOnly();
+      }
     } catch (e) {
-      if (statusEl) statusEl.textContent = "🟡 RETRYING...";
+      if (statusEl) statusEl.textContent = "🟡 RETRYING";
     }
   }
 
@@ -206,26 +217,28 @@
     if (codeEl) codeEl.textContent = adminRoomCode;
     if (statusEl) statusEl.textContent = "CONNECTING...";
 
-    if (adminEventSource) { try { adminEventSource.close(); } catch (e) {} }
-    if (adminPollInterval) { clearInterval(adminPollInterval); }
+    if (adminEventSource) { try { adminEventSource.close(); } catch (e) {} adminEventSource = null; }
+    if (adminPollTimer) { clearInterval(adminPollTimer); adminPollTimer = null; }
+    lastAdminMsgTime = 0;
 
-    // 1) Immediate + periodic HTTPS polling (100% immune to SSE/WebRTC firewalls!)
+    // 1) Immediate catch-up + gentle 6-second incremental poll (never rate-limited, never wipes DOM)
     pollAdminScoresOnce();
-    adminPollInterval = setInterval(pollAdminScoresOnce, 3000);
+    adminPollTimer = setInterval(pollAdminScoresOnce, 6000);
 
-    // 2) Also open SSE stream for sub-second instant updates when supported
-    const topic = scoreTopic(adminRoomCode);
+    // 2) Live SSE push stream for instant sub-second arrivals
     try {
-      adminEventSource = new EventSource(`${NTFY_BASE}/${topic}/sse?since=12h`);
-      adminEventSource.onopen = () => {
-        if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED";
-      };
+      adminEventSource = new EventSource(`${NTFY_BASE}/${scoreTopic(adminRoomCode)}/sse`);
+      adminEventSource.onopen = () => { if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED"; };
       adminEventSource.onmessage = (ev) => {
         try {
           const outer = JSON.parse(ev.data);
+          if (outer && typeof outer.time === "number" && outer.time >= lastAdminMsgTime) {
+            lastAdminMsgTime = outer.time + 1;
+          }
           if (outer && outer.event === "message" && outer.message) {
             const payload = JSON.parse(outer.message);
-            const verdict = ingestStudentScore(payload);
+            const verdict = ingestStudentScore(payload, true);
+            if (verdict.changed && state.adminView === "dashboard") updateAdminTableOnly();
             if (!verdict.ok && payload.deviceId) {
               broadcastAdminCommand({ action: "REJECT_DEVICE", targetDevice: payload.deviceId, reason: verdict.reason });
             }
@@ -237,16 +250,17 @@
 
   async function pollStudentCmdOnce() {
     if (IS_ADMIN || !state.roomCode) return;
+    const sinceParam = lastCmdTime > 0 ? String(lastCmdTime) : "1h";
     try {
-      const res = await fetch(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/json?poll=1&since=1h`, { cache: "no-store" });
+      const res = await fetch(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/json?poll=1&since=${sinceParam}`, { cache: "no-store" });
       if (!res.ok) return;
       setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
       const text = await res.text();
       if (!text.trim()) return;
-      const lines = text.trim().split("\n");
-      lines.forEach((line) => {
+      text.trim().split("\n").forEach((line) => {
         try {
           const outer = JSON.parse(line);
+          if (outer && typeof outer.time === "number" && outer.time >= lastCmdTime) lastCmdTime = outer.time + 1;
           if (outer && outer.event === "message" && outer.message) {
             handleAdminCommandOnStudent(JSON.parse(outer.message));
           }
@@ -257,20 +271,20 @@
 
   function startStudentCmdListener() {
     if (IS_ADMIN || !state.roomCode) return;
-    if (studentCmdSource) { try { studentCmdSource.close(); } catch (e) {} }
-    if (studentPollInterval) { clearInterval(studentPollInterval); }
+    if (studentCmdSource) { try { studentCmdSource.close(); } catch (e) {} studentCmdSource = null; }
+    if (studentPollTimer) { clearInterval(studentPollTimer); studentPollTimer = null; }
+    lastCmdTime = 0;
 
     pollStudentCmdOnce();
-    studentPollInterval = setInterval(pollStudentCmdOnce, 4000);
+    studentPollTimer = setInterval(pollStudentCmdOnce, 7000);
 
     try {
-      studentCmdSource = new EventSource(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/sse?since=10m`);
-      studentCmdSource.onopen = () => {
-        setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
-      };
+      studentCmdSource = new EventSource(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/sse`);
+      studentCmdSource.onopen = () => setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
       studentCmdSource.onmessage = (ev) => {
         try {
           const outer = JSON.parse(ev.data);
+          if (outer && typeof outer.time === "number" && outer.time >= lastCmdTime) lastCmdTime = outer.time + 1;
           if (outer && outer.event === "message" && outer.message) {
             handleAdminCommandOnStudent(JSON.parse(outer.message));
           }
@@ -299,31 +313,42 @@
     LOCAL_BC.onmessage = (e) => {
       if (!e.data) return;
       if (IS_ADMIN && adminAuthenticated && e.data.type === "STUDENT_SCORE" && e.data.payload) {
-        if (e.data.room === adminRoomCode) ingestStudentScore(e.data.payload);
+        if (String(e.data.room || "").toUpperCase() === adminRoomCode) {
+          const v = ingestStudentScore(e.data.payload, true);
+          if (v.changed && state.adminView === "dashboard") updateAdminTableOnly();
+        }
       } else if (!IS_ADMIN && e.data.type === "ADMIN_CMD" && e.data.payload) {
-        if (e.data.payload.room === state.roomCode) handleAdminCommandOnStudent(e.data.payload);
+        if (String(e.data.payload.room || "").toUpperCase() === state.roomCode) handleAdminCommandOnStudent(e.data.payload);
       }
     };
   }
 
-  function ingestStudentScore(p, silentRender) {
+  function ingestStudentScore(p, silent) {
+    if (!p || typeof p !== "object") return { ok: false, changed: false, reason: "BAD_DATA" };
     const expectedSig = signPayload(p, adminRoomCode);
     if (p.sig && p.sig !== expectedSig) {
-      securityAlerts.unshift(`🛡 TAMPER BLOCKED: Forged packet rejected for ${p.team || "Unknown"}`);
-      securityAlerts = securityAlerts.slice(0, 10);
-      if (IS_ADMIN && state.adminView === "dashboard") renderAll();
-      return { ok: false, reason: "TAMPER_DETECTED" };
+      const alertText = `🛡 TAMPER BLOCKED: Forged packet rejected for ${p.team || "Unknown"}`;
+      if (!securityAlerts.includes(alertText)) {
+        securityAlerts.unshift(alertText);
+        securityAlerts = securityAlerts.slice(0, 10);
+        if (!silent && IS_ADMIN && state.adminView === "dashboard") updateAdminTableOnly();
+        return { ok: false, changed: true, reason: "TAMPER_DETECTED" };
+      }
+      return { ok: false, changed: false, reason: "TAMPER_DETECTED" };
     }
 
     const rollKey = String(p.rollNo || p.studentId || p.team || "student").toLowerCase().trim();
-    if (!rollKey) return { ok: false, reason: "MISSING_ID" };
+    if (!rollKey) return { ok: false, changed: false, reason: "MISSING_ID" };
 
     const existing = adminScoresMap[rollKey];
     if (existing && existing.deviceId && p.deviceId && existing.deviceId !== p.deviceId) {
-      securityAlerts.unshift(`🚨 DEVICE HIJACK BLOCKED: Roll "${p.rollNo || p.team}" tried playing on another device (${p.deviceId} ≠ ${existing.deviceId})!`);
-      securityAlerts = securityAlerts.slice(0, 10);
-      if (IS_ADMIN && state.adminView === "dashboard") renderAll();
-      return { ok: false, reason: "DEVICE_MISMATCH" };
+      const alertText = `🚨 DEVICE HIJACK BLOCKED: Roll "${p.rollNo || p.team}" tried playing on another device (${p.deviceId} ≠ ${existing.deviceId})!`;
+      if (!securityAlerts.includes(alertText)) {
+        securityAlerts.unshift(alertText);
+        securityAlerts = securityAlerts.slice(0, 10);
+        return { ok: false, changed: true, reason: "DEVICE_MISMATCH" };
+      }
+      return { ok: false, changed: false, reason: "DEVICE_MISMATCH" };
     }
 
     if (p.deviceId) {
@@ -331,16 +356,19 @@
         (row) => row.deviceId === p.deviceId && String(row.rollNo || row.studentId).toLowerCase().trim() !== rollKey
       );
       if (otherOwner) {
-        securityAlerts.unshift(`🚨 MULTI-ACCOUNT BLOCKED: Device ${p.deviceId} (${otherOwner.team}) tried submitting as "${p.team}"!`);
-        securityAlerts = securityAlerts.slice(0, 10);
-        if (IS_ADMIN && state.adminView === "dashboard") renderAll();
-        return { ok: false, reason: "ONE_DEVICE_ONE_STUDENT" };
+        const alertText = `🚨 MULTI-ACCOUNT BLOCKED: Device ${p.deviceId} (${otherOwner.team}) tried submitting as "${p.team}"!`;
+        if (!securityAlerts.includes(alertText)) {
+          securityAlerts.unshift(alertText);
+          securityAlerts = securityAlerts.slice(0, 10);
+          return { ok: false, changed: true, reason: "ONE_DEVICE_ONE_STUDENT" };
+        }
+        return { ok: false, changed: false, reason: "ONE_DEVICE_ONE_STUDENT" };
       }
     }
 
-    // Keep highest progress / latest timestamp so replay of older SSE events doesn't overwrite newer scores
-    if (existing && (existing.ts || 0) > (p.ts || 0)) {
-      return { ok: true };
+    // Deduplicate: do NOT re-render if we already have this exact or newer timestamp!
+    if (existing && (existing.ts || 0) >= (p.ts || 0)) {
+      return { ok: true, changed: false };
     }
 
     adminScoresMap[rollKey] = {
@@ -361,8 +389,7 @@
       ts: p.ts || Date.now()
     };
     try { localStorage.setItem(ADMIN_SCORES_KEY, JSON.stringify(adminScoresMap)); } catch (e) {}
-    if (!silentRender && IS_ADMIN && state.adminView === "dashboard") renderAll();
-    return { ok: true };
+    return { ok: true, changed: true };
   }
 
   function getSortedTop60() {
@@ -404,13 +431,9 @@
   function autoSendToAdmin(ending, statusLabel) {
     if (IS_ADMIN || !state.signedIn) return;
     const payload = buildStudentPacket(ending, statusLabel);
-
-    // 1) Local same-browser sync
     if (LOCAL_BC && state.roomCode) {
       try { LOCAL_BC.postMessage({ type: "STUDENT_SCORE", room: state.roomCode, payload }); } catch (e) {}
     }
-
-    // 2) Instant HTTPS Cloud Relay (works on 4G/5G/Wi-Fi & GitHub Pages!)
     if (!state.roomCode) {
       setStudentSyncBadge("ENTER ROOM CODE", false);
       return;
@@ -422,11 +445,9 @@
     })
       .then((res) => {
         if (res.ok) setStudentSyncBadge(`🟢 SYNCED (${state.roomCode})`, true);
-        else setStudentSyncBadge("RETRYING...", false);
+        else setStudentSyncBadge("SYNC RETRYING", false);
       })
-      .catch(() => {
-        setStudentSyncBadge("OFFLINE · SAVED", false);
-      });
+      .catch(() => setStudentSyncBadge("OFFLINE · SAVED", false));
   }
 
   function saveStudentLocal() {
@@ -462,7 +483,7 @@
   }
 
   /* ========================================================================
-     2. TIMER & HUD RENDERERS
+     2. TIMER & HUD
      ======================================================================== */
   function formatTime(sec) {
     const m = Math.floor(sec / 60);
@@ -523,7 +544,7 @@
   function renderHUD() {
     const hud = document.getElementById("hud-strip");
     const hideHud = (IS_ADMIN && (!adminAuthenticated || state.adminView === "dashboard")) || (!IS_ADMIN && (!state.signedIn || state.securityBlocked));
-    hud.style.display = hideHud ? "none" : "flex";
+    if (hud) hud.style.display = hideHud ? "none" : "flex";
 
     if (!IS_ADMIN) {
       const disp = document.getElementById("student-name-display");
@@ -531,15 +552,18 @@
       const rLbl = document.getElementById("student-room-label");
       if (rLbl) rLbl.textContent = state.roomCode || "ENTER CODE";
     } else if (adminAuthenticated) {
-      document.getElementById("adm-tab-dash").classList.toggle("active", state.adminView === "dashboard");
-      document.getElementById("adm-tab-sim").classList.toggle("active", state.adminView === "demo");
+      const td = document.getElementById("adm-tab-dash"); if (td) td.classList.toggle("active", state.adminView === "dashboard");
+      const ts = document.getElementById("adm-tab-sim"); if (ts) ts.classList.toggle("active", state.adminView === "demo");
       const showDemoNav = state.adminView === "demo";
-      document.getElementById("btn-adm-act1").hidden = !showDemoNav;
-      document.getElementById("btn-adm-act2").hidden = !showDemoNav;
-      document.getElementById("btn-adm-replay").hidden = !showDemoNav;
+      ["btn-adm-act1", "btn-adm-act2", "btn-adm-replay"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.hidden = !showDemoNav;
+      });
       const uBtn = document.getElementById("btn-host-unlock");
-      uBtn.classList.toggle("active", state.hostUnlock);
-      uBtn.textContent = state.hostUnlock ? "🔓 Unlock: ON" : "🔓 Unlock: OFF";
+      if (uBtn) {
+        uBtn.classList.toggle("active", state.hostUnlock);
+        uBtn.textContent = state.hostUnlock ? "🔓 Unlock: ON" : "🔓 Unlock: OFF";
+      }
       const codeEl = document.getElementById("admin-room-code");
       if (codeEl) codeEl.textContent = adminRoomCode;
     }
@@ -547,29 +571,33 @@
     updateTimerUI();
     if (hideHud) return;
 
-    document.getElementById("pacing-badge").textContent = PACING_META[`${state.act}-${state.act === 3 ? 1 : state.phase}`] || "";
-    document.getElementById("kpi-cash").textContent = `₹${state.kpi.cash.toFixed(1)} Cr`;
+    const pb = document.getElementById("pacing-badge");
+    if (pb) pb.textContent = PACING_META[`${state.act}-${state.act === 3 ? 1 : state.phase}`] || "";
+    const kc = document.getElementById("kpi-cash"); if (kc) kc.textContent = `₹${state.kpi.cash.toFixed(1)} Cr`;
     const profEl = document.getElementById("kpi-profit");
-    profEl.textContent = `${state.kpi.profit >= 0 ? "+" : ""}₹${state.kpi.profit.toFixed(1)} Cr`;
-    profEl.className = `kpi-val ${state.kpi.profit >= 0 ? "text-emerald" : "text-crimson"}`;
+    if (profEl) {
+      profEl.textContent = `${state.kpi.profit >= 0 ? "+" : ""}₹${state.kpi.profit.toFixed(1)} Cr`;
+      profEl.className = `kpi-val ${state.kpi.profit >= 0 ? "text-emerald" : "text-crimson"}`;
+    }
     const ucEl = document.getElementById("kpi-unitcost");
-    ucEl.textContent = `₹${Math.round(state.kpi.unitCost)}`;
-    ucEl.className = `kpi-val ${state.kpi.unitCost <= 18 ? "text-emerald" : state.kpi.unitCost <= 24 ? "text-gold" : "text-crimson"}`;
-    document.getElementById("kpi-trust").textContent = `${Math.round(state.kpi.trust)}%`;
-    document.getElementById("kpi-coldchain").textContent = `${Math.round(state.kpi.coldChain)}%`;
-    document.getElementById("kpi-share").textContent = `${Math.round(state.kpi.share)}%`;
+    if (ucEl) {
+      ucEl.textContent = `₹${Math.round(state.kpi.unitCost)}`;
+      ucEl.className = `kpi-val ${state.kpi.unitCost <= 18 ? "text-emerald" : state.kpi.unitCost <= 24 ? "text-gold" : "text-crimson"}`;
+    }
+    const kt = document.getElementById("kpi-trust"); if (kt) kt.textContent = `${Math.round(state.kpi.trust)}%`;
+    const kcc = document.getElementById("kpi-coldchain"); if (kcc) kcc.textContent = `${Math.round(state.kpi.coldChain)}%`;
+    const ks = document.getElementById("kpi-share"); if (ks) ks.textContent = `${Math.round(state.kpi.share)}%`;
 
     const stepper = document.getElementById("phase-stepper");
-    if (state.act === 3) {
-      stepper.innerHTML = `<span class="step-chip active">ALL 8 PHASES DONE</span>`;
-    } else {
-      const doneArr = state.act === 1 ? state.act1.completedPhases : state.act2.completedPhases;
-      stepper.innerHTML = [1, 2, 3, 4]
-        .map((p) => {
-          const cls = p === state.phase ? "active" : doneArr.includes(p) ? "done" : "";
-          return `<button class="step-chip ${cls}" data-jump-phase="${p}">Phase ${p}</button>`;
-        })
-        .join("");
+    if (stepper) {
+      if (state.act === 3) {
+        stepper.innerHTML = `<span class="step-chip active">ALL 8 PHASES DONE</span>`;
+      } else {
+        const doneArr = state.act === 1 ? state.act1.completedPhases : state.act2.completedPhases;
+        stepper.innerHTML = [1, 2, 3, 4]
+          .map((p) => `<button class="step-chip ${p === state.phase ? "active" : doneArr.includes(p) ? "done" : ""}" data-jump-phase="${p}">Phase ${p}</button>`)
+          .join("");
+      }
     }
   }
 
@@ -578,7 +606,7 @@
       <div class="join-card">
         <div class="phase-kicker">STUDENT ARENA · DEVICE-LOCKED AUTO-SYNC</div>
         <h2 class="phase-title" style="margin:6px 0 10px;">Join Operation McAloo</h2>
-        <p style="font-size:13.5px; color:var(--muted); margin-bottom:20px;">Enter your Full Name, Roll Number, and the <strong>Classroom Room Code</strong> shown on the Projector. Your phone locks to your Roll Number automatically.</p>
+        <p style="font-size:13.5px; color:var(--muted); margin-bottom:20px;">Enter your Full Name, Roll Number, and the <strong>Classroom Room Code</strong> shown on the Projector.</p>
         <div style="display:flex; flex-direction:column; gap:12px; text-align:left;">
           <div>
             <label class="kpi-lbl" style="margin-bottom:4px;">YOUR FULL NAME</label>
@@ -601,11 +629,74 @@
       </div>`;
   }
 
-  function renderAdminDashboard() {
+  function buildAdminTableContent() {
     const rows = getSortedTop60();
     const top3 = rows.slice(0, 3);
+    const podiumHtml = top3.length
+      ? `<div class="grid-3" style="margin-bottom:16px;">
+           ${top3.map((r, i) => `
+             <div class="glass-panel" style="border:2px solid ${i === 0 ? "var(--gold)" : i === 1 ? "#cbd5e1" : "#f59e0b"};">
+               <div class="panel-tag">${i === 0 ? "🥇 RANK #1 · CEO CHAMPION" : i === 1 ? "🥈 RANK #2 · RUNNER-UP" : "🥉 RANK #3 · PODIUM"}</div>
+               <h3 class="panel-title" style="margin:4px 0;">${esc(r.team)}</h3>
+               <div class="mono ${r.profit >= 0 ? "text-emerald" : "text-crimson"}" style="font-size:28px; font-weight:800;">${r.profit >= 0 ? "+" : ""}₹${Number(r.profit).toFixed(1)} Cr</div>
+               <div class="mono" style="font-size:11.5px; color:var(--muted); margin-top:4px;">Tasks ${r.tasksDone || 0}/8 · Share ${r.share}% · Trust ${r.trust}%</div>
+               <div style="font-size:12px; color:var(--gold); margin-top:4px;">${esc(r.endingTitle)}</div>
+             </div>`).join("")}
+         </div>`
+      : "";
+
+    const alertsHtml = securityAlerts.length
+      ? `<div style="margin-bottom:12px; padding:10px 14px; border-radius:10px; background:rgba(229,57,53,0.16); border:1px solid var(--crimson);">
+           <div class="panel-tag" style="color:#ff6b6b; margin-bottom:4px;">🛡 LIVE CYBERSECURITY ALERTS (${securityAlerts.length})</div>
+           ${securityAlerts.slice(0, 4).map((a) => `<div style="font-size:12px; color:#fecaca; margin-top:2px;">${esc(a)}</div>`).join("")}
+         </div>`
+      : "";
+
+    const tbodyHtml = rows.length
+      ? rows.map((r, i) => `
+          <tr>
+            <td class="mono text-gold"><strong>#${i + 1}</strong></td>
+            <td><strong>${esc(r.team)}</strong></td>
+            <td class="mono" style="font-size:11.5px; color:#7dd3fc;"><strong>${r.tasksDone || 0} / 8</strong> · ${esc(r.status)}</td>
+            <td class="mono ${r.profit >= 0 ? "text-emerald" : "text-crimson"}" style="font-weight:800;">${r.profit >= 0 ? "+" : ""}₹${Number(r.profit).toFixed(1)} Cr</td>
+            <td class="mono">${r.share}%</td>
+            <td class="mono">${r.trust}%</td>
+            <td class="mono">${r.ife} / ${r.efe} / ${r.cpm}</td>
+            <td class="mono" style="font-size:10.5px; color:#34d399;">🔒 ${esc(r.deviceId || "LOCKED")}</td>
+            <td style="font-size:11.5px;">${esc(r.endingTitle)}</td>
+          </tr>`).join("")
+      : `<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--muted);">Waiting for students to join Room <strong class="text-gold">${esc(adminRoomCode)}</strong>. Click <strong>🧪 Test Live Sync</strong> above to verify!</td></tr>`;
+
+    return { count: rows.length, podiumHtml, alertsHtml, tbodyHtml };
+  }
+
+  function updateAdminTableOnly() {
+    const wrap = document.getElementById("admin-live-table-wrap");
+    const cnt = document.getElementById("admin-student-count");
+    if (!wrap) return;
+    const d = buildAdminTableContent();
+    if (cnt) cnt.innerHTML = `${d.count} <span style="font-size:16px; color:var(--muted);">/ 60</span>`;
+    wrap.innerHTML = `
+      ${d.podiumHtml}
+      <div class="glass-panel">
+        <div class="panel-head">
+          <h3 class="panel-title">Live Ranked Top 60 Students (Updates Live After Every Task!)</h3>
+          <span class="pill-tag">🔒 DEVICE-BOUND ANTI-CHEAT ACTIVE</span>
+        </div>
+        ${d.alertsHtml}
+        <table class="matrix-tbl">
+          <thead>
+            <tr><th>Rank</th><th>Student (Roll No)</th><th>Tasks Done</th><th>Net Profit (₹ Cr)</th><th>Share</th><th>Trust</th><th>IFE / EFE / CPM</th><th>Device Security</th><th>Ending</th></tr>
+          </thead>
+          <tbody>${d.tbodyHtml}</tbody>
+        </table>
+      </div>`;
+  }
+
+  function renderAdminDashboard() {
     const joinUrl = getStudentJoinUrl();
-    const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(joinUrl)}`;
+    const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(joinUrl)}`;
+    const d = buildAdminTableContent();
 
     return `
       <div class="ending-banner" style="grid-template-columns:1.25fr 0.75fr;">
@@ -614,86 +705,43 @@
           <h2 class="phase-title" style="margin-bottom:8px;">🏆 Live Top 60 Classroom Dashboard</h2>
           <p style="font-size:13.5px; color:#cbd5e1; margin-bottom:10px;">Students scan the QR code or enter Room Code <strong class="mono text-gold">${esc(adminRoomCode)}</strong>. Every completed task updates their score here live!</p>
           <div class="code-box">${esc(joinUrl)}</div>
-          <div style="display:flex; gap:10px; margin-top:12px; flex-wrap:wrap;">
-            <button class="btn-ui btn-gold" id="dash-copy-link">📋 Copy Student Join Link</button>
-            <button class="btn-ui btn-emerald" id="dash-export-csv">⬇ Export Top 60 CSV</button>
-            <button class="btn-ui" id="dash-new-room">🔄 New Room Code</button>
-            <button class="btn-ui btn-danger" id="dash-clear-all">🗑 Clear Class</button>
+          <div style="display:flex; gap:9px; margin-top:12px; flex-wrap:wrap;">
+            <button class="btn-ui btn-gold" data-dash-action="copy">📋 Copy Student Link</button>
+            <button class="btn-ui btn-emerald" data-dash-action="csv">⬇ Export Top 60 CSV</button>
+            <button class="btn-ui" data-dash-action="test-sync">🧪 Test Live Sync</button>
+            <button class="btn-ui" data-dash-action="new-room">🔄 New Room Code</button>
+            <button class="btn-ui btn-danger" data-dash-action="clear">🗑 Clear Class</button>
           </div>
         </div>
         <div class="ending-profit-hero" style="text-align:center; display:flex; flex-direction:column; align-items:center; gap:10px;">
           <img src="${qrImgUrl}" alt="Scan to join classroom game" style="width:140px; height:140px; border-radius:10px; background:#fff; padding:6px;" />
           <div>
             <div class="kpi-lbl">STUDENTS LIVE IN ROOM ${esc(adminRoomCode)}</div>
-            <div class="profit-big text-gold" style="font-size:32px;">${rows.length} <span style="font-size:16px; color:var(--muted);">/ 60</span></div>
+            <div id="admin-student-count" class="profit-big text-gold" style="font-size:32px;">${d.count} <span style="font-size:16px; color:var(--muted);">/ 60</span></div>
           </div>
         </div>
       </div>
 
-      ${
-        top3.length
-          ? `<div class="grid-3">
-               ${top3
-                 .map(
-                   (r, i) => `
-                   <div class="glass-panel" style="border:2px solid ${i === 0 ? "var(--gold)" : i === 1 ? "#cbd5e1" : "#f59e0b"};">
-                     <div class="panel-tag">${i === 0 ? "🥇 RANK #1 · CEO CHAMPION" : i === 1 ? "🥈 RANK #2 · RUNNER-UP" : "🥉 RANK #3 · PODIUM"}</div>
-                     <h3 class="panel-title" style="margin:4px 0;">${esc(r.team)}</h3>
-                     <div class="mono ${r.profit >= 0 ? "text-emerald" : "text-crimson"}" style="font-size:28px; font-weight:800;">${r.profit >= 0 ? "+" : ""}₹${Number(r.profit).toFixed(1)} Cr</div>
-                     <div class="mono" style="font-size:11.5px; color:var(--muted); margin-top:4px;">Tasks ${r.tasksDone || 0}/8 · Share ${r.share}% · Trust ${r.trust}%</div>
-                     <div style="font-size:12px; color:var(--gold); margin-top:4px;">${esc(r.endingTitle)}</div>
-                   </div>`
-                 )
-                 .join("")}
-             </div>`
-          : ""
-      }
-
-      <div class="glass-panel">
-        <div class="panel-head">
-          <h3 class="panel-title">Live Ranked Top 60 Students (Updates After Every Single Task!)</h3>
-          <span class="pill-tag">🔒 DEVICE-BOUND ANTI-CHEAT ACTIVE</span>
+      <div id="admin-live-table-wrap">
+        ${d.podiumHtml}
+        <div class="glass-panel">
+          <div class="panel-head">
+            <h3 class="panel-title">Live Ranked Top 60 Students (Updates Live After Every Task!)</h3>
+            <span class="pill-tag">🔒 DEVICE-BOUND ANTI-CHEAT ACTIVE</span>
+          </div>
+          ${d.alertsHtml}
+          <table class="matrix-tbl">
+            <thead>
+              <tr><th>Rank</th><th>Student (Roll No)</th><th>Tasks Done</th><th>Net Profit (₹ Cr)</th><th>Share</th><th>Trust</th><th>IFE / EFE / CPM</th><th>Device Security</th><th>Ending</th></tr>
+            </thead>
+            <tbody>${d.tbodyHtml}</tbody>
+          </table>
         </div>
-        ${
-          securityAlerts.length
-            ? `<div style="margin-bottom:12px; padding:10px 14px; border-radius:10px; background:rgba(229,57,53,0.16); border:1px solid var(--crimson);">
-                 <div class="panel-tag" style="color:#ff6b6b; margin-bottom:4px;">🛡 LIVE CYBERSECURITY ALERTS (${securityAlerts.length})</div>
-                 ${securityAlerts.slice(0, 4).map((a) => `<div style="font-size:12px; color:#fecaca; margin-top:2px;">${esc(a)}</div>`).join("")}
-               </div>`
-            : ""
-        }
-        <table class="matrix-tbl">
-          <thead>
-            <tr><th>Rank</th><th>Student (Roll No)</th><th>Tasks Done</th><th>Net Profit (₹ Cr)</th><th>Share</th><th>Trust</th><th>IFE / EFE / CPM</th><th>Device Security</th><th>Ending</th></tr>
-          </thead>
-          <tbody>
-            ${
-              rows.length
-                ? rows
-                    .map(
-                      (r, i) => `
-                      <tr>
-                        <td class="mono text-gold"><strong>#${i + 1}</strong></td>
-                        <td><strong>${esc(r.team)}</strong></td>
-                        <td class="mono" style="font-size:11.5px; color:#7dd3fc;"><strong>${r.tasksDone || 0} / 8</strong> · ${esc(r.status)}</td>
-                        <td class="mono ${r.profit >= 0 ? "text-emerald" : "text-crimson"}" style="font-weight:800;">${r.profit >= 0 ? "+" : ""}₹${Number(r.profit).toFixed(1)} Cr</td>
-                        <td class="mono">${r.share}%</td>
-                        <td class="mono">${r.trust}%</td>
-                        <td class="mono">${r.ife} / ${r.efe} / ${r.cpm}</td>
-                        <td class="mono" style="font-size:10.5px; color:#34d399;">🔒 ${esc(r.deviceId || "LOCKED")}</td>
-                        <td style="font-size:11.5px;">${esc(r.endingTitle)}</td>
-                      </tr>`
-                    )
-                    .join("")
-                : `<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--muted);">Waiting for students to join Room <strong class="text-gold">${esc(adminRoomCode)}</strong>. Scores appear here automatically the second any student joins or finishes Task 1!</td></tr>`
-            }
-          </tbody>
-        </table>
       </div>`;
   }
 
   /* ========================================================================
-     3. SIMULATION PHASES (REUSED CLEANLY)
+     3. SIMULATION PHASES
      ======================================================================== */
   function renderRationaleBlock(phaseKey, validationText, isReady, btnLabel, actionName) {
     const saved = (state.act === 1 ? state.act1.rationales[phaseKey] : state.act2.rationales[phaseKey]) || { p: "", s: "" };
@@ -735,35 +783,41 @@
     const activeD = DATA.dossiers.find((d) => d.id === state.act1.activeDossier) || DATA.dossiers[0];
     let totalFlagged = 0;
     const dossierDone = {};
+    const dossierCounts = {};
     DATA.dossiers.forEach((d) => {
       const sCount = d.items.filter((it) => state.act1.flags[it.id] === "S").length;
       const wCount = d.items.filter((it) => state.act1.flags[it.id] === "W").length;
+      dossierCounts[d.id] = { s: sCount, w: wCount };
       dossierDone[d.id] = sCount === 2 && wCount === 2;
       totalFlagged += sCount + wCount;
     });
     const all4Done = Object.values(dossierDone).every(Boolean);
+    const curC = dossierCounts[activeD.id];
 
     return `
       <div class="phase-hero">
         <div>
           <div class="phase-kicker">ACT I · PHASE 1 OF 4 · TOPICS 1 &amp; 2: INTERNAL ASSESSMENT &amp; INTERNAL AUDIT</div>
           <h2 class="phase-title">1998 Functional Department Audit</h2>
-          <p class="phase-desc">Tap each of the 4 department buttons below. Inside EACH department, tap <strong>＋ STRENGTH</strong> on 2 items and <strong>✕ WEAKNESS</strong> on 2 items.</p>
+          <p class="phase-desc">Tap each of the 4 department buttons below. Inside EACH department, pick exactly <strong>2 Strengths</strong> and <strong>2 Weaknesses</strong>.</p>
         </div>
         <div class="kpi-cell"><span class="kpi-lbl">FLAGGED</span><span class="kpi-val text-gold">${totalFlagged} / 16</span></div>
       </div>
       <div class="glass-panel">
         <div class="dossier-tabs">
-          ${DATA.dossiers.map((d) => `<button class="dossier-tab ${d.id === activeD.id ? "active" : ""} ${dossierDone[d.id] ? "complete" : ""}" data-select-dossier="${d.id}">${dossierDone[d.id] ? "✅" : "📂"} ${esc(d.name)}</button>`).join("")}
+          ${DATA.dossiers.map((d) => `<button class="dossier-tab ${d.id === activeD.id ? "active" : ""} ${dossierDone[d.id] ? "complete" : ""}" data-select-dossier="${d.id}">${dossierDone[d.id] ? "✅" : "📂"} ${esc(d.name)} (${dossierCounts[d.id].s}S/${dossierCounts[d.id].w}W)</button>`).join("")}
         </div>
-        <div class="panel-head"><div><div class="panel-tag">${esc(activeD.code)}</div><h3 class="panel-title">${esc(activeD.name)}</h3></div><span class="pill-tag">PICK 2 STRENGTHS &amp; 2 WEAKNESSES</span></div>
+        <div class="panel-head">
+          <div><div class="panel-tag">${esc(activeD.code)}</div><h3 class="panel-title">${esc(activeD.name)}</h3></div>
+          <span class="pill-tag" style="color:${curC.s===2 && curC.w===2 ? "#34d399" : "#ffc72c"};">THIS TAB: ${curC.s}/2 STRENGTHS · ${curC.w}/2 WEAKNESSES</span>
+        </div>
         <p style="font-size:13px; color:var(--muted); margin-bottom:14px;">${esc(activeD.summary)}</p>
         ${activeD.items.map((it) => {
           const cur = state.act1.flags[it.id];
           return `<div class="audit-row"><div class="audit-text">${esc(it.text)}</div><div class="audit-actions"><button class="flag-btn ${cur === "S" ? "sel-S" : ""}" data-flag-item="${it.id}" data-flag-val="S">＋ STRENGTH</button><button class="flag-btn ${cur === "W" ? "sel-W" : ""}" data-flag-item="${it.id}" data-flag-val="W">✕ WEAKNESS</button></div></div>`;
         }).join("")}
       </div>
-      ${renderRationaleBlock("a1p1", "Complete all 4 department tabs (2 Strengths + 2 Weaknesses in each).", all4Done, "Lock Task 1 & Score Live →", "lock-a1p1")}`;
+      ${renderRationaleBlock("a1p1", "Complete all 4 department tabs with EXACTLY 2 Strengths & 2 Weaknesses in each.", all4Done, "Lock Task 1 & Score Live →", "lock-a1p1")}`;
   }
 
   function renderAct1Phase2() {
@@ -808,12 +862,12 @@
           <h2 class="phase-title">Value Chain Re-Engineering &amp; VRIO Stress-Test</h2>
           <p class="phase-desc">Drag sliders to total <strong>exactly 100%</strong>, then tap the <strong>V, R, I, O</strong> buttons.</p>
         </div>
-        <div class="kpi-cell"><span class="kpi-lbl">VCA TOTAL</span><span class="kpi-val ${totalPct === 100 ? "text-emerald" : "text-crimson"}">${totalPct}% / 100%</span></div>
+        <div class="kpi-cell"><span class="kpi-lbl">VCA TOTAL</span><span id="vca-total-badge" class="kpi-val ${totalPct === 100 ? "text-emerald" : "text-crimson"}">${totalPct}% / 100%</span></div>
       </div>
       <div class="grid-2">
         <div class="glass-panel">
-          <div class="panel-head"><h3 class="panel-title">1. Value Chain Sliders</h3><span class="mono ${totalPct === 100 ? "text-emerald" : "text-crimson"}">Est. Cost: ₹${estUnit} · Cold: ${estCold}%</span></div>
-          ${DATA.vcaBuckets.map((b) => `<div class="slider-row"><div class="slider-top"><span>${esc(b.name)}</span><span class="mono text-gold">${vca[b.id]}%</span></div><input type="range" min="${b.min}" max="${b.max}" step="5" value="${vca[b.id]}" data-vca-slider="${b.id}" /><div style="font-size:11.5px; color:var(--muted); margin-top:4px;">${esc(b.desc)}</div></div>`).join("")}
+          <div class="panel-head"><h3 class="panel-title">1. Value Chain Sliders</h3><span id="vca-est-label" class="mono ${totalPct === 100 ? "text-emerald" : "text-crimson"}">Est. Cost: ₹${estUnit} · Cold: ${estCold}%</span></div>
+          ${DATA.vcaBuckets.map((b) => `<div class="slider-row"><div class="slider-top"><span>${esc(b.name)}</span><span id="vca-val-${b.id}" class="mono text-gold">${vca[b.id]}%</span></div><input type="range" min="${b.min}" max="${b.max}" step="5" value="${vca[b.id]}" data-vca-slider="${b.id}" /><div style="font-size:11.5px; color:var(--muted); margin-top:4px;">${esc(b.desc)}</div></div>`).join("")}
         </div>
         <div class="glass-panel">
           <div class="panel-head"><h3 class="panel-title">2. VRIO Toggle Buttons</h3><span class="pill-tag">TAP YES / NO</span></div>
@@ -836,7 +890,7 @@
         <div>
           <div class="phase-kicker">ACT I · PHASE 4 OF 4 · TOPIC 6: IFE MATRIX</div>
           <h2 class="phase-title">10-Factor IFE Matrix &amp; Day 1 Strategy Code</h2>
-          <p class="phase-desc">Balance Weights to sum to <strong>exact 1.00</strong> and assign honest Ratings (1–4).</p>
+          <p class="phase-desc">Edit Weights (press Enter or tap outside after typing) so they sum to <strong>exact 1.00</strong>, and pick Ratings (1–4).</p>
         </div>
         <div class="kpi-cell"><span class="kpi-lbl">IFE SCORE</span><span class="kpi-val ${totalScore >= 2.5 ? "text-emerald" : "text-crimson"}">${totalScore.toFixed(2)} / 4.00</span></div>
       </div>
@@ -960,27 +1014,34 @@
   function renderAll() {
     renderHUD();
     const stage = document.getElementById("warroom-stage");
+    if (!stage) return;
 
-    if (IS_ADMIN && !adminAuthenticated) {
-      document.getElementById("admin-topbar").hidden = true;
-      stage.innerHTML = renderAdminLoginGate();
-      return;
-    }
-    if (IS_ADMIN && adminAuthenticated) {
-      document.getElementById("admin-topbar").hidden = false;
-    }
-    if (!IS_ADMIN && state.securityBlocked) {
-      stage.innerHTML = renderSecurityBlockedScreen();
-      return;
-    }
-    if (IS_ADMIN && state.adminView === "dashboard") {
-      stage.innerHTML = renderAdminDashboard();
-      bindAdminDashButtons();
-      return;
-    }
-    if (!IS_ADMIN && !state.signedIn) {
-      stage.innerHTML = renderStudentSignIn();
-      return;
+    const admBar = document.getElementById("admin-topbar");
+    const stuBar = document.getElementById("student-topbar");
+
+    if (IS_ADMIN) {
+      if (stuBar) stuBar.hidden = true;
+      if (!adminAuthenticated) {
+        if (admBar) admBar.hidden = true;
+        stage.innerHTML = renderAdminLoginGate();
+        return;
+      }
+      if (admBar) admBar.hidden = false;
+      if (state.adminView === "dashboard") {
+        stage.innerHTML = renderAdminDashboard();
+        return;
+      }
+    } else {
+      if (admBar) admBar.hidden = true;
+      if (stuBar) stuBar.hidden = false;
+      if (state.securityBlocked) {
+        stage.innerHTML = renderSecurityBlockedScreen();
+        return;
+      }
+      if (!state.signedIn) {
+        stage.innerHTML = renderStudentSignIn();
+        return;
+      }
     }
 
     if (state.act === 1) {
@@ -990,38 +1051,6 @@
     } else {
       stage.innerHTML = renderAIReplay();
     }
-  }
-
-  function bindAdminDashButtons() {
-    const copyBtn = document.getElementById("dash-copy-link");
-    if (copyBtn) copyBtn.onclick = () => { navigator.clipboard && navigator.clipboard.writeText(getStudentJoinUrl()); showToast("Student Join Link copied!"); };
-    const newRm = document.getElementById("dash-new-room");
-    if (newRm) newRm.onclick = () => {
-      adminRoomCode = generateRoomCode();
-      localStorage.setItem(ADMIN_ROOM_KEY, adminRoomCode);
-      adminScoresMap = {};
-      securityAlerts = [];
-      localStorage.removeItem(ADMIN_SCORES_KEY);
-      startAdminListener();
-      renderAll();
-      showToast(`New Room Created: ${adminRoomCode}`);
-    };
-    const expBtn = document.getElementById("dash-export-csv");
-    if (expBtn) expBtn.onclick = () => {
-      const rows = getSortedTop60();
-      const header = "Rank,Student,Tasks Done,Net Profit (Rs Cr),Revenue (Rs Cr),Share %,Trust %,IFE,EFE,CPM,Device ID,Ending\n";
-      const body = rows.map((r, i) => `${i+1},"${String(r.team).replace(/"/g,'""')}",${r.tasksDone||0}/8,${r.profit},${r.revenue},${r.share},${r.trust},${r.ife},${r.efe},${r.cpm},${r.deviceId||""},"${String(r.endingTitle).replace(/"/g,'""')}"`).join("\n");
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([header + body], { type: "text/csv;charset=utf-8;" }));
-      a.download = `Operation_McAloo_${adminRoomCode}_Top60.csv`;
-      a.click();
-    };
-    const clrBtn = document.getElementById("dash-clear-all");
-    if (clrBtn) clrBtn.onclick = () => {
-      adminScoresMap = {}; securityAlerts = [];
-      try { localStorage.removeItem(ADMIN_SCORES_KEY); } catch (e) {}
-      renderAll(); showToast("Class scores cleared!");
-    };
   }
 
   function executeQuarter() {
@@ -1084,19 +1113,21 @@
   }
 
   function attemptAdminLogin() {
-    const val = ((document.getElementById("inp-admin-pass") || {}).value || "").trim();
+    const inp = document.getElementById("inp-admin-pass");
+    const val = (inp ? inp.value : "").trim();
     if (val !== ADMIN_PASSCODE) { showToast("❌ Wrong Admin Passcode!"); return; }
     adminAuthenticated = true;
     try { sessionStorage.setItem(ADMIN_AUTH_KEY, "1"); } catch (e) {}
-    startAdminListener();
     renderAll();
+    startAdminListener();
     showToast("🔓 Admin Dashboard Unlocked!");
   }
 
+  /* ========================================================================
+     4. SINGLE CLEAN GLOBAL EVENT DELEGATION (ZERO DEAD BUTTONS)
+     ======================================================================== */
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && IS_ADMIN && !adminAuthenticated) {
-      attemptAdminLogin();
-    }
+    if (e.key === "Enter" && IS_ADMIN && !adminAuthenticated) attemptAdminLogin();
   });
 
   document.addEventListener("click", (e) => {
@@ -1104,10 +1135,53 @@
 
     if (t.closest("[data-admin-login]")) { attemptAdminLogin(); return; }
 
+    // Admin Dashboard delegated buttons (never break on re-render!)
+    const da = t.closest("[data-dash-action]");
+    if (da && IS_ADMIN && adminAuthenticated) {
+      const act = da.dataset.dashAction;
+      if (act === "copy") {
+        navigator.clipboard && navigator.clipboard.writeText(getStudentJoinUrl());
+        showToast("Student Join Link copied!");
+      } else if (act === "new-room") {
+        adminRoomCode = generateRoomCode();
+        try { localStorage.setItem(ADMIN_ROOM_KEY, adminRoomCode); } catch (err) {}
+        adminScoresMap = {}; securityAlerts = [];
+        try { localStorage.removeItem(ADMIN_SCORES_KEY); } catch (err) {}
+        renderAll();
+        startAdminListener();
+        showToast(`New Room Created: ${adminRoomCode}`);
+      } else if (act === "test-sync") {
+        const testP = {
+          studentId: "TestStudent-001", team: "Test Student (001)", rollNo: "001",
+          deviceId: "DEV-TESTSYNC", tasksDone: 1, status: "Task 1/8 Done (+₹20 Cr)",
+          profit: 20.0, revenue: 45.0, share: 8, trust: 38, ife: 2.86, efe: 0, cpm: 0,
+          endingTitle: "In Progress", ts: Date.now()
+        };
+        testP.sig = signPayload(testP, adminRoomCode);
+        fetch(`${NTFY_BASE}/${scoreTopic(adminRoomCode)}`, { method: "POST", body: JSON.stringify(testP) })
+          .then(() => { showToast("🧪 Test packet sent over cloud! Watch table..."); setTimeout(pollAdminScoresOnce, 1200); })
+          .catch(() => showToast("⚠ Network error sending test packet."));
+      } else if (act === "csv") {
+        const rows = getSortedTop60();
+        const header = "Rank,Student,Tasks Done,Net Profit (Rs Cr),Revenue (Rs Cr),Share %,Trust %,IFE,EFE,CPM,Device ID,Ending\n";
+        const body = rows.map((r, i) => `${i+1},"${String(r.team).replace(/"/g,'""')}",${r.tasksDone||0}/8,${r.profit},${r.revenue},${r.share},${r.trust},${r.ife},${r.efe},${r.cpm},${r.deviceId||""},"${String(r.endingTitle).replace(/"/g,'""')}"`).join("\n");
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([header + body], { type: "text/csv;charset=utf-8;" }));
+        a.download = `Operation_McAloo_${adminRoomCode}_Top60.csv`;
+        a.click();
+      } else if (act === "clear") {
+        adminScoresMap = {}; securityAlerts = [];
+        try { localStorage.removeItem(ADMIN_SCORES_KEY); } catch (err) {}
+        updateAdminTableOnly();
+        showToast("Class scores cleared!");
+      }
+      return;
+    }
+
     if (t.closest("[data-student-join]")) {
-      const n = (document.getElementById("inp-student-name").value || "").trim();
-      const r = (document.getElementById("inp-student-roll").value || "").trim();
-      const rm = (document.getElementById("inp-room-code").value || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const n = ((document.getElementById("inp-student-name") || {}).value || "").trim();
+      const r = ((document.getElementById("inp-student-roll") || {}).value || "").trim();
+      const rm = ((document.getElementById("inp-room-code") || {}).value || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
       if (!n || !r) { showToast("Enter BOTH Full Name and Roll Number."); return; }
       if (!rm) { showToast("Enter the Classroom Room Code shown on Projector!"); return; }
       state.studentName = n; state.rollNo = r; state.roomCode = rm; state.signedIn = true;
@@ -1225,17 +1299,29 @@
     }
   });
 
+  // Live slider label update WITHOUT destroying the DOM while dragging!
   document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (t.dataset.vcaSlider) {
+      const id = t.dataset.vcaSlider;
+      state.act1.vca[id] = parseInt(t.value, 10);
+      const lbl = document.getElementById(`vca-val-${id}`);
+      if (lbl) lbl.textContent = state.act1.vca[id] + "%";
+      const vca = state.act1.vca;
+      const tot = vca.inbound + vca.ops + vca.outbound + vca.marketing;
+      const tb = document.getElementById("vca-total-badge");
+      if (tb) { tb.textContent = `${tot}% / 100%`; tb.className = `kpi-val ${tot === 100 ? "text-emerald" : "text-crimson"}`; }
+    }
+  });
+
+  // Commit slider & number inputs cleanly on 'change' so typing never loses focus!
+  document.addEventListener("change", (e) => {
     const t = e.target;
     if (t.dataset.vcaSlider) { state.act1.vca[t.dataset.vcaSlider] = parseInt(t.value, 10); saveStudentLocal(); renderAll(); }
     else if (t.dataset.ifeW) { state.act1.ifeWeights[t.dataset.ifeW] = parseFloat(t.value) || 0; saveStudentLocal(); renderAll(); }
     else if (t.dataset.efeW) { state.act2.efeWeights[t.dataset.efeW] = parseFloat(t.value) || 0; saveStudentLocal(); renderAll(); }
     else if (t.dataset.cpmW) { state.act2.cpmWeights[t.dataset.cpmW] = parseFloat(t.value) || 0; saveStudentLocal(); renderAll(); }
-  });
-
-  document.addEventListener("change", (e) => {
-    const t = e.target;
-    if (t.dataset.rationaleKey) {
+    else if (t.dataset.rationaleKey) {
       const b = state.act === 1 ? state.act1.rationales : state.act2.rationales;
       if (!b[t.dataset.rationaleKey]) b[t.dataset.rationaleKey] = { p: "", s: "" };
       b[t.dataset.rationaleKey][t.dataset.rationaleSlot] = t.value;
@@ -1256,45 +1342,28 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     if (IS_ADMIN) {
-      document.getElementById("student-topbar").hidden = true;
       document.title = "ADMIN · Operation McAloo Live Top 60";
-      if (adminAuthenticated) {
-        document.getElementById("admin-topbar").hidden = false;
-        startAdminListener();
-      }
-      document.getElementById("btn-copy-student-link").onclick = () => {
-        navigator.clipboard && navigator.clipboard.writeText(getStudentJoinUrl());
-        showToast("Student Join Link copied!");
-      };
-      document.getElementById("btn-host-unlock").onclick = () => { state.hostUnlock = !state.hostUnlock; renderAll(); };
-      document.getElementById("btn-reset-sim").onclick = () => {
-        const curView = state.adminView;
-        state = createFreshState();
-        state.adminView = curView;
-        renderAll(); showToast("Admin Demo reset.");
-      };
-      // Admin Live Classroom Timer Buttons (Synced to ALL 60 Students!)
-      document.getElementById("btn-adm-timer-toggle").onclick = () => {
-        state.timerRunning = !state.timerRunning;
-        updateTimerUI();
+      if (adminAuthenticated) startAdminListener();
+
+      const cpBtn = document.getElementById("btn-copy-student-link");
+      if (cpBtn) cpBtn.onclick = () => { navigator.clipboard && navigator.clipboard.writeText(getStudentJoinUrl()); showToast("Student Join Link copied!"); };
+      const ulBtn = document.getElementById("btn-host-unlock");
+      if (ulBtn) ulBtn.onclick = () => { state.hostUnlock = !state.hostUnlock; renderAll(); };
+      const rsBtn = document.getElementById("btn-reset-sim");
+      if (rsBtn) rsBtn.onclick = () => { const curView = state.adminView; state = createFreshState(); state.adminView = curView; renderAll(); showToast("Admin Demo reset."); };
+
+      const ttBtn = document.getElementById("btn-adm-timer-toggle");
+      if (ttBtn) ttBtn.onclick = () => {
+        state.timerRunning = !state.timerRunning; updateTimerUI();
         broadcastAdminCommand({ action: "TIMER_SYNC", timerSec: state.timerSec, timerRunning: state.timerRunning });
-        showToast(state.timerRunning ? "▶ Classroom Timer STARTED for all students!" : "⏸ Classroom Timer PAUSED!");
+        showToast(state.timerRunning ? "▶ Classroom Timer STARTED!" : "⏸ Classroom Timer PAUSED!");
       };
-      document.getElementById("btn-adm-timer-add1").onclick = () => {
-        state.timerSec += 60; updateTimerUI();
-        broadcastAdminCommand({ action: "TIMER_SYNC", timerSec: state.timerSec, timerRunning: state.timerRunning });
-        showToast("+1 Minute added for all students!");
-      };
-      document.getElementById("btn-adm-timer-add5").onclick = () => {
-        state.timerSec += 300; updateTimerUI();
-        broadcastAdminCommand({ action: "TIMER_SYNC", timerSec: state.timerSec, timerRunning: state.timerRunning });
-        showToast("+5 Minutes added for all students!");
-      };
-      document.getElementById("btn-adm-timer-reset").onclick = () => {
-        state.timerSec = 1800; state.timerRunning = false; updateTimerUI();
-        broadcastAdminCommand({ action: "TIMER_SYNC", timerSec: state.timerSec, timerRunning: false });
-        showToast("Timer reset to 30:00.");
-      };
+      const t1 = document.getElementById("btn-adm-timer-add1");
+      if (t1) t1.onclick = () => { state.timerSec += 60; updateTimerUI(); broadcastAdminCommand({ action: "TIMER_SYNC", timerSec: state.timerSec, timerRunning: state.timerRunning }); showToast("+1 Min added!"); };
+      const t5 = document.getElementById("btn-adm-timer-add5");
+      if (t5) t5.onclick = () => { state.timerSec += 300; updateTimerUI(); broadcastAdminCommand({ action: "TIMER_SYNC", timerSec: state.timerSec, timerRunning: state.timerRunning }); showToast("+5 Mins added!"); };
+      const tr = document.getElementById("btn-adm-timer-reset");
+      if (tr) tr.onclick = () => { state.timerSec = 1800; state.timerRunning = false; updateTimerUI(); broadcastAdminCommand({ action: "TIMER_SYNC", timerSec: state.timerSec, timerRunning: false }); showToast("Timer reset to 30:00."); };
     } else {
       loadStudentLocal();
       const rmBtn = document.getElementById("btn-student-room");
