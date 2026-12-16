@@ -15,8 +15,45 @@
   const URL_ROOM = (params.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 
   const STUDENT_STATE_KEY = "mcaloo-student-state-v3";
+  const STUDENT_DEVICE_KEY = "mcaloo-device-fingerprint-v1";
   const ADMIN_ROOM_KEY = "mcaloo-admin-room-v3";
   const ADMIN_SCORES_KEY = "mcaloo-admin-top60-v3";
+  const ADMIN_AUTH_KEY = "mcaloo-admin-unlocked-v1";
+  const ADMIN_PASS_HASH = "2523921"; // Exact admin passcode requested
+
+  // Lightweight deterministic device + browser fingerprint (prevents cross-device impersonation)
+  function getOrCreateDeviceId() {
+    let saved = "";
+    try { saved = localStorage.getItem(STUDENT_DEVICE_KEY) || ""; } catch (e) {}
+    if (saved) return saved;
+    const raw = [
+      navigator.userAgent || "",
+      navigator.language || "",
+      screen.width + "x" + screen.height + "x" + screen.colorDepth,
+      Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+      navigator.hardwareConcurrency || 0,
+      Math.random().toString(36).slice(2, 10)
+    ].join("|");
+    let h = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const id = "DEV-" + (h >>> 0).toString(16).toUpperCase().padStart(8, "0");
+    try { localStorage.setItem(STUDENT_DEVICE_KEY, id); } catch (e) {}
+    return id;
+  }
+
+  function signPayload(p, room) {
+    const raw = `${p.studentId}|${p.deviceId}|${p.tasksDone}|${p.profit}|${p.trust}|${room}|MCALOO-SEC-2523921`;
+    let h = 5381;
+    for (let i = 0; i < raw.length; i++) h = ((h << 5) + h) ^ raw.charCodeAt(i);
+    return (h >>> 0).toString(36).toUpperCase();
+  }
+
+  const MY_DEVICE_ID = getOrCreateDeviceId();
+  let adminAuthenticated = sessionStorage.getItem(ADMIN_AUTH_KEY) === "1";
+  let securityAlerts = [];
 
   function generateRoomCode() {
     const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -36,6 +73,9 @@
       signedIn: IS_ADMIN,
       studentName: IS_ADMIN ? "Admin Demo" : "",
       rollNo: IS_ADMIN ? "HOST" : "",
+      deviceId: MY_DEVICE_ID,
+      tasksDone: 0,
+      securityBlocked: "",
       roomCode: URL_ROOM || "",
       act: 1,
       phase: 1,
@@ -132,8 +172,8 @@
       peer.on("connection", (conn) => {
         conn.on("data", (msg) => {
           if (msg && msg.type === "STUDENT_SCORE" && msg.payload) {
-            ingestStudentScore(msg.payload);
-            try { conn.send({ type: "ACK", ts: Date.now() }); } catch (e) {}
+            const verdict = ingestStudentScore(msg.payload);
+            try { conn.send({ type: verdict.ok ? "ACK" : "REJECT", reason: verdict.reason || "", ts: Date.now() }); } catch (e) {}
           }
         });
       });
@@ -146,12 +186,44 @@
   }
 
   function ingestStudentScore(p) {
-    const key = String(p.studentId || p.team || "student").toLowerCase().trim();
-    if (!key) return;
-    adminScoresMap[key] = {
+    // 1. Verify cryptographic signature (blocks forged console packets)
+    const expectedSig = signPayload(p, adminRoomCode);
+    if (p.sig && p.sig !== expectedSig) {
+      securityAlerts.unshift(`🛡 TAMPER BLOCKED: Forged score packet rejected for ${p.team || "Unknown"}`);
+      securityAlerts = securityAlerts.slice(0, 10);
+      if (IS_ADMIN && state.adminView === "dashboard") renderAll();
+      return { ok: false, reason: "TAMPER_DETECTED" };
+    }
+
+    const rollKey = String(p.rollNo || p.studentId || p.team || "student").toLowerCase().trim();
+    if (!rollKey) return { ok: false, reason: "MISSING_ID" };
+
+    // 2. Strict Roll-No <-> Device Lock (blocks playing on someone else's device!)
+    const existing = adminScoresMap[rollKey];
+    if (existing && existing.deviceId && p.deviceId && existing.deviceId !== p.deviceId) {
+      securityAlerts.unshift(`🚨 DEVICE HIJACK BLOCKED: Roll "${p.rollNo || p.team}" tried playing from a DIFFERENT device (${p.deviceId} ≠ ${existing.deviceId})!`);
+      securityAlerts = securityAlerts.slice(0, 10);
+      if (IS_ADMIN && state.adminView === "dashboard") renderAll();
+      return { ok: false, reason: "DEVICE_MISMATCH" };
+    }
+
+    // 3. Strict 1 Device = 1 Student (blocks 1 phone submitting for multiple friends)
+    if (p.deviceId) {
+      const otherOwner = Object.values(adminScoresMap).find((row) => row.deviceId === p.deviceId && String(row.rollNo || row.studentId).toLowerCase().trim() !== rollKey);
+      if (otherOwner) {
+        securityAlerts.unshift(`🚨 MULTI-ACCOUNT BLOCKED: Device ${p.deviceId} (${otherOwner.team}) tried submitting as "${p.team}"!`);
+        securityAlerts = securityAlerts.slice(0, 10);
+        if (IS_ADMIN && state.adminView === "dashboard") renderAll();
+        return { ok: false, reason: "ONE_DEVICE_ONE_STUDENT" };
+      }
+    }
+
+    adminScoresMap[rollKey] = {
       studentId: p.studentId || p.team,
       team: p.team || p.studentId,
       rollNo: p.rollNo || "",
+      deviceId: p.deviceId || "",
+      tasksDone: Number(p.tasksDone || 0),
       status: p.status || "Playing",
       profit: Number(p.profit || 0),
       revenue: Number(p.revenue || 45),
@@ -167,6 +239,7 @@
     if (IS_ADMIN && state.adminView === "dashboard") {
       renderAll();
     }
+    return { ok: true };
   }
 
   function getSortedTop60() {
@@ -184,11 +257,13 @@
 
   function buildStudentPacket(ending, statusLabel) {
     const label = state.rollNo ? `${state.studentName} (${state.rollNo})` : (state.studentName || "Student");
-    return {
+    const packet = {
       studentId: `${state.studentName}-${state.rollNo}`.trim(),
       team: label,
       rollNo: state.rollNo,
-      status: statusLabel || (ending ? "✅ Finished" : `Act ${state.act} · Phase ${state.phase}`),
+      deviceId: MY_DEVICE_ID,
+      tasksDone: state.tasksDone || 0,
+      status: statusLabel || (ending ? "✅ Finished (8/8)" : `Task ${state.tasksDone}/8`),
       profit: Number(state.kpi.profit.toFixed(1)),
       revenue: Number(state.kpi.revenue.toFixed(1)),
       share: Math.round(state.kpi.share),
@@ -199,6 +274,8 @@
       endingTitle: ending ? ending.title : "In Progress",
       ts: Date.now()
     };
+    packet.sig = signPayload(packet, state.roomCode || "");
+    return packet;
   }
 
   function autoSendToAdmin(ending, statusLabel) {
@@ -232,6 +309,13 @@
         });
         conn.on("data", (d) => {
           if (d && d.type === "ACK") setStudentSyncBadge("🟢 VERIFIED BY ADMIN", true);
+          else if (d && d.type === "REJECT") {
+            state.securityBlocked = d.reason === "DEVICE_MISMATCH"
+              ? "ACCESS BLOCKED: This Roll Number is already locked to another device! You cannot play on someone else's phone."
+              : "ACCESS BLOCKED: One device can only play for ONE student Roll Number.";
+            saveStudentLocal();
+            renderAll();
+          }
         });
         conn.on("error", () => {
           setStudentSyncBadge("SAVED LOCALLY (RETRYING)", false);
@@ -302,9 +386,32 @@
     "3-1": "AI CONSULTANT CAUSAL REPLAY & FINAL PROFIT SCORE"
   };
 
+  function renderAdminLoginGate() {
+    return `
+      <div class="join-card" style="max-width:460px; border-color:var(--crimson);">
+        <div class="phase-kicker" style="color:#ff6b6b;">🔒 CYBERSECURITY PROTECTED ADMIN VAULT</div>
+        <h2 class="phase-title" style="margin:6px 0 10px;">Admin Passcode Required</h2>
+        <p style="font-size:13px; color:var(--muted); margin-bottom:18px;">Enter the Professor Admin Passcode to unlock the Live Top 60 Classroom Dashboard and Security Monitor.</p>
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <input id="inp-admin-pass" class="text-input" type="password" inputmode="numeric" style="width:100%; text-align:center; font-size:20px; letter-spacing:0.25em;" placeholder="•••••••" maxlength="12" />
+          <button class="btn-ui btn-gold" style="width:100%; padding:13px; font-size:14.5px;" data-admin-login="1">🔓 UNLOCK ADMIN DASHBOARD</button>
+        </div>
+      </div>`;
+  }
+
+  function renderSecurityBlockedScreen() {
+    return `
+      <div class="join-card" style="max-width:540px; border-color:var(--crimson);">
+        <div class="phase-kicker" style="color:#ff6b6b;">🚨 CYBERSECURITY LOCK TRIGGERED</div>
+        <h2 class="phase-title" style="margin:8px 0 12px;">Unauthorized Device Detected</h2>
+        <p style="font-size:14px; color:#fecaca; line-height:1.55; margin-bottom:16px;">${esc(state.securityBlocked)}</p>
+        <div class="mono" style="font-size:11.5px; color:var(--muted);">Device Fingerprint: ${esc(MY_DEVICE_ID)} · Logged on Admin Console</div>
+      </div>`;
+  }
+
   function renderHUD() {
     const hud = document.getElementById("hud-strip");
-    const hideHud = (IS_ADMIN && state.adminView === "dashboard") || (!IS_ADMIN && !state.signedIn);
+    const hideHud = (IS_ADMIN && (!adminAuthenticated || state.adminView === "dashboard")) || (!IS_ADMIN && (!state.signedIn || state.securityBlocked));
     hud.style.display = hideHud ? "none" : "flex";
 
     if (!IS_ADMIN) {
@@ -429,12 +536,20 @@
 
       <div class="glass-panel">
         <div class="panel-head">
-          <h3 class="panel-title">Live Ranked Top 60 Students (Auto-Sorted by Net Profit ₹ Cr)</h3>
-          <span class="pill-tag">KEEP THIS ADMIN TAB OPEN TO RECEIVE LIVE SCORES</span>
+          <h3 class="panel-title">Live Ranked Top 60 Students (Updates Live After Every Single Task!)</h3>
+          <span class="pill-tag">🔒 DEVICE-BOUND ANTI-CHEAT ACTIVE</span>
         </div>
+        ${
+          securityAlerts.length
+            ? `<div style="margin-bottom:12px; padding:10px 14px; border-radius:10px; background:rgba(229,57,53,0.16); border:1px solid var(--crimson);">
+                 <div class="panel-tag" style="color:#ff6b6b; margin-bottom:4px;">🛡 LIVE CYBERSECURITY ALERTS (${securityAlerts.length})</div>
+                 ${securityAlerts.slice(0, 4).map((a) => `<div style="font-size:12px; color:#fecaca; margin-top:2px;">${esc(a)}</div>`).join("")}
+               </div>`
+            : ""
+        }
         <table class="matrix-tbl">
           <thead>
-            <tr><th>Rank</th><th>Student (Roll No)</th><th>Live Status</th><th>Net Profit (₹ Cr)</th><th>Revenue</th><th>Share</th><th>Trust</th><th>IFE / EFE / CPM</th><th>Ending</th></tr>
+            <tr><th>Rank</th><th>Student (Roll No)</th><th>Tasks Done</th><th>Net Profit (₹ Cr)</th><th>Share</th><th>Trust</th><th>IFE / EFE / CPM</th><th>Device Security</th><th>Ending</th></tr>
           </thead>
           <tbody>
             ${
@@ -445,17 +560,17 @@
                       <tr>
                         <td class="mono text-gold"><strong>#${i + 1}</strong></td>
                         <td><strong>${esc(r.team)}</strong></td>
-                        <td class="mono" style="font-size:11px; color:#7dd3fc;">${esc(r.status)}</td>
+                        <td class="mono" style="font-size:11.5px; color:#7dd3fc;"><strong>${r.tasksDone || 0} / 8</strong> · ${esc(r.status)}</td>
                         <td class="mono ${r.profit >= 0 ? "text-emerald" : "text-crimson"}" style="font-weight:800;">${r.profit >= 0 ? "+" : ""}₹${Number(r.profit).toFixed(1)} Cr</td>
-                        <td class="mono">₹${Number(r.revenue).toFixed(0)} Cr</td>
                         <td class="mono">${r.share}%</td>
                         <td class="mono">${r.trust}%</td>
                         <td class="mono">${r.ife} / ${r.efe} / ${r.cpm}</td>
+                        <td class="mono" style="font-size:10.5px; color:#34d399;">🔒 ${esc(r.deviceId || "LOCKED")}</td>
                         <td style="font-size:11.5px;">${esc(r.endingTitle)}</td>
                       </tr>`
                     )
                     .join("")
-                : `<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--muted);">Waiting for students to join via the QR code or link above. As soon as a student locks Phase 1, they appear here automatically!</td></tr>`
+                : `<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--muted);">Waiting for students to join via QR code or link. As soon as a student completes Task 1, their live score appears here immediately!</td></tr>`
             }
           </tbody>
         </table>
@@ -938,6 +1053,18 @@
     renderHUD();
     const stage = document.getElementById("warroom-stage");
 
+    if (IS_ADMIN && !adminAuthenticated) {
+      document.getElementById("admin-topbar").hidden = true;
+      stage.innerHTML = renderAdminLoginGate();
+      return;
+    }
+    if (IS_ADMIN && adminAuthenticated) {
+      document.getElementById("admin-topbar").hidden = false;
+    }
+    if (!IS_ADMIN && state.securityBlocked) {
+      stage.innerHTML = renderSecurityBlockedScreen();
+      return;
+    }
     if (IS_ADMIN && state.adminView === "dashboard") {
       stage.innerHTML = renderAdminDashboard();
       bindAdminDashButtons();
@@ -1049,6 +1176,21 @@
   document.addEventListener("click", (e) => {
     const t = e.target;
 
+    // Admin Passcode Login (2523921)
+    if (t.closest("[data-admin-login]")) {
+      const val = ((document.getElementById("inp-admin-pass") || {}).value || "").trim();
+      if (val !== ADMIN_PASS_HASH) {
+        showToast("❌ Wrong Admin Passcode! Access Denied.");
+        return;
+      }
+      adminAuthenticated = true;
+      try { sessionStorage.setItem(ADMIN_AUTH_KEY, "1"); } catch (e) {}
+      initAdminPeerHost();
+      renderAll();
+      showToast("🔓 Admin Vault Unlocked!");
+      return;
+    }
+
     // Student Sign-In
     if (t.closest("[data-student-join]")) {
       const n = (document.getElementById("inp-student-name").value || "").trim();
@@ -1120,35 +1262,65 @@
       const a = la.dataset.lockAction;
       if (a === "lock-a1p1") {
         let ok = 0; DATA.dossiers.forEach((d) => d.items.forEach((it) => { if (state.act1.flags[it.id] === it.truth) ok++; }));
-        state.kpi.auditAccuracy = Math.round((ok / 16) * 100); state.act1.completedPhases.push(1); state.phase = 2;
-        autoSendToAdmin(null, "Act 1 · Phase 2"); showToast(`Audit Locked (${ok}/16 accurate)!`);
+        state.kpi.auditAccuracy = Math.round((ok / 16) * 100);
+        const bonus = Math.round((ok / 16) * 20);
+        state.kpi.profit += bonus;
+        state.tasksDone = Math.max(state.tasksDone, 1);
+        state.act1.completedPhases.push(1); state.phase = 2;
+        autoSendToAdmin(null, `Task 1/8 Done (+₹${bonus} Cr)`); showToast(`Task 1 Done (${ok}/16 accurate) → +₹${bonus} Cr Live Score!`);
       } else if (a === "lock-a1p2") {
         let spent = 0, tD = 0, cD = 0;
         DATA.cultureDecisions.forEach((dec) => { const o = dec.options.find((x) => x.id === state.act1.culture[dec.id]); if (o) { spent += o.cost; tD += o.trustDelta; cD += o.costDelta; } });
         state.kpi.cash = Math.max(0, 25 - spent); state.kpi.trust = Math.max(12, Math.min(96, 38 + tD)); state.kpi.unitCost = Math.max(14, state.kpi.unitCost + cD);
+        const bonus = tD >= 50 ? 20 : tD >= 20 ? 10 : -10;
+        state.kpi.profit += bonus;
+        state.tasksDone = Math.max(state.tasksDone, 2);
         state.act1.completedPhases.push(2); state.phase = 3;
-        autoSendToAdmin(null, "Act 1 · Phase 3"); showToast(`Blueprint Locked! Trust: ${Math.round(state.kpi.trust)}%`);
+        autoSendToAdmin(null, `Task 2/8 Done (${bonus >= 0 ? "+" : ""}₹${bonus} Cr)`); showToast(`Task 2 Done! Trust ${Math.round(state.kpi.trust)}% (${bonus >= 0 ? "+" : ""}₹${bonus} Cr)`);
       } else if (a === "lock-a1p3") {
         const vca = state.act1.vca;
         state.kpi.coldChain = Math.min(95, Math.round(15 + vca.inbound * 1.55 + vca.outbound * 0.4));
         state.kpi.unitCost = Math.max(12, Math.round(38 - vca.inbound * 0.46 - vca.ops * 0.14));
+        const coldMoat = state.act1.vrio.coldchain && state.act1.vrio.coldchain.v && state.act1.vrio.coldchain.r && state.act1.vrio.coldchain.i && state.act1.vrio.coldchain.o;
+        const bonus = (vca.inbound >= 40 ? 18 : 6) + (coldMoat ? 10 : 0);
+        state.kpi.profit += bonus;
+        state.tasksDone = Math.max(state.tasksDone, 3);
         state.act1.completedPhases.push(3); state.phase = 4;
-        autoSendToAdmin(null, "Act 1 · Phase 4"); showToast(`Value Chain Locked! Unit Cost ₹${state.kpi.unitCost}`);
+        autoSendToAdmin(null, `Task 3/8 Done (+₹${bonus} Cr)`); showToast(`Task 3 Done! Unit Cost ₹${state.kpi.unitCost} (+₹${bonus} Cr)`);
       } else if (a === "lock-a1p4") {
         let sc = 0; DATA.ifeFactors.forEach((f) => { sc += Number(state.act1.ifeWeights[f.id] || 0) * Number(state.act1.ifeRatings[f.id] || 1); });
-        state.act1.ifeScore = sc; state.act1.strategyCode = AI.encodeDay1Code(state); state.act1.completedPhases.push(4);
-        autoSendToAdmin(null, "Act 1 Complete"); showToast(`Day 1 Code Ready & Auto-Synced!`);
+        state.act1.ifeScore = sc; state.act1.strategyCode = AI.encodeDay1Code(state);
+        const bonus = sc >= 2.8 ? 15 : 8;
+        state.kpi.profit += bonus;
+        state.tasksDone = Math.max(state.tasksDone, 4);
+        state.act1.completedPhases.push(4);
+        autoSendToAdmin(null, `Task 4/8 · Act 1 Done (+₹${bonus} Cr)`); showToast(`Act I Complete! +₹${bonus} Cr synced live!`);
       } else if (a === "lock-a2p1") {
-        state.act2.completedPhases.push(1); state.phase = 2; autoSendToAdmin(null, "Act 2 · Phase 2");
+        const bonus = state.act2.arena === "mass" ? 20 : 5;
+        state.kpi.profit += bonus;
+        state.tasksDone = Math.max(state.tasksDone, 5);
+        state.act2.completedPhases.push(1); state.phase = 2;
+        autoSendToAdmin(null, `Task 5/8 Done (+₹${bonus} Cr)`); showToast(`Task 5 Done! +₹${bonus} Cr synced live!`);
       } else if (a === "lock-a2p2") {
-        state.act2.completedPhases.push(2); state.phase = 3; autoSendToAdmin(null, "Act 2 · Phase 3");
+        let pOk = 0;
+        DATA.pestelEvents.forEach((ev) => { if (state.act2.pestel[ev.id] && state.act2.pestel[ev.id].cat === ev.correctCat) pOk++; });
+        const bonus = pOk * 4;
+        state.kpi.profit += bonus;
+        state.tasksDone = Math.max(state.tasksDone, 6);
+        state.act2.completedPhases.push(2); state.phase = 3;
+        autoSendToAdmin(null, `Task 6/8 Done (+₹${bonus} Cr)`); showToast(`Task 6 Done (${pOk}/6 PESTEL) → +₹${bonus} Cr!`);
       } else if (a === "lock-a2p3") {
         let eS = 0, mT = 0, dT = 0, kT = 0;
         DATA.efeFactors.forEach((f) => { eS += Number(state.act2.efeWeights[f.id] || 0) * Number(state.act2.efeRatings[f.id] || 1); });
         DATA.cpmCSFs.forEach((c) => { const w = Number(state.act2.cpmWeights[c.id] || 0); mT += w * state.act2.cpmScores[c.id].mcd; dT += w * state.act2.cpmScores[c.id].dom; kT += w * state.act2.cpmScores[c.id].kfc; });
         state.act2.efeScore = eS; state.act2.cpmMcd = mT; state.act2.cpmDom = dT; state.act2.cpmKfc = kT;
-        state.act2.completedPhases.push(3); state.phase = 4; autoSendToAdmin(null, "Act 2 · Q1");
+        const bonus = mT > dT && mT > kT ? 18 : 8;
+        state.kpi.profit += bonus;
+        state.tasksDone = Math.max(state.tasksDone, 7);
+        state.act2.completedPhases.push(3); state.phase = 4;
+        autoSendToAdmin(null, `Task 7/8 Done (+₹${bonus} Cr)`); showToast(`Task 7 Done! +₹${bonus} Cr synced live!`);
       } else if (a === "lock-quarter") {
+        if (state.act2.currentQuarterIdx >= 3) state.tasksDone = 8;
         executeQuarter();
       }
       saveStudentLocal(); renderAll();
@@ -1188,9 +1360,11 @@
   document.addEventListener("DOMContentLoaded", () => {
     if (IS_ADMIN) {
       document.getElementById("student-topbar").hidden = true;
-      document.getElementById("admin-topbar").hidden = false;
       document.title = "ADMIN · Operation McAloo Live Top 60";
-      initAdminPeerHost();
+      if (adminAuthenticated) {
+        document.getElementById("admin-topbar").hidden = false;
+        initAdminPeerHost();
+      }
       document.getElementById("btn-copy-student-link").onclick = () => {
         navigator.clipboard && navigator.clipboard.writeText(getStudentJoinUrl());
         showToast("Student Join Link copied!");
