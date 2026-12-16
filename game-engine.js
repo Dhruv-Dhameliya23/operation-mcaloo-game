@@ -21,8 +21,11 @@
   const ADMIN_AUTH_KEY = "mcaloo-admin-unlocked-v1";
   const ADMIN_PASSCODE = "2523921";
 
-  const NTFY_BASE = "https://ntfy.sh";
-  const LOCAL_BC = "BroadcastChannel" in window ? new BroadcastChannel("mcaloo-local-sync-v5") : null;
+  const MQTT_BROKERS = [
+    "wss://broker.emqx.io:8084/mqtt",
+    "wss://broker.hivemq.com:8884/mqtt"
+  ];
+  const LOCAL_BC = "BroadcastChannel" in window ? new BroadcastChannel("mcaloo-local-sync-v6") : null;
 
   function generateRoomCode() {
     const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -143,21 +146,26 @@
     if (saved && typeof saved === "object") adminScoresMap = saved;
   } catch (e) {}
 
-  let adminEventSource = null;
-  let adminPollTimer = null;
-  let lastAdminMsgTime = 0;
-  let studentCmdSource = null;
-  let studentPollTimer = null;
-  let lastCmdTime = 0;
+  let mqttClient = null;
+  let mqttConnected = false;
+  let mqttBrokerIdx = 0;
+  let pendingQueue = [];
 
   /* ========================================================================
-     1. RELIABLE HTTPS CLOUD RELAY (ZERO DOM THRASHING, ZERO RATE-LIMITS)
+     1. INSTANT REAL-TIME MQTT OVER WSS (ZERO CORS, RETAINED SCORES, 60+ USERS)
      ======================================================================== */
-  function scoreTopic(code) {
-    return `mcaloo26-s-${String(code || "").toLowerCase().replace(/[^a-z0-9]/g, "")}`;
+  function cleanRoom(code) {
+    return String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  }
+  function scoreWildcard(code) {
+    return `mcaloo26/${cleanRoom(code)}/scores/+`;
+  }
+  function studentScoreTopic(code, rollKey) {
+    const safeRoll = String(rollKey || "anon").toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+    return `mcaloo26/${cleanRoom(code)}/scores/${safeRoll}`;
   }
   function cmdTopic(code) {
-    return `mcaloo26-c-${String(code || "").toLowerCase().replace(/[^a-z0-9]/g, "")}`;
+    return `mcaloo26/${cleanRoom(code)}/cmd`;
   }
 
   function getStudentJoinUrl() {
@@ -167,48 +175,85 @@
     return u.toString();
   }
 
-  function broadcastAdminCommand(cmdObj) {
-    const payload = { ...cmdObj, room: adminRoomCode, ts: Date.now() };
-    const body = JSON.stringify(payload);
-    if (LOCAL_BC) {
-      try { LOCAL_BC.postMessage({ type: "ADMIN_CMD", payload }); } catch (e) {}
+  function connectMqtt(roomCode, onConnectedCb) {
+    const rm = cleanRoom(roomCode);
+    if (!rm || typeof window.mqtt === "undefined") return;
+    if (mqttClient) {
+      try { mqttClient.end(true); } catch (e) {}
+      mqttClient = null;
+      mqttConnected = false;
     }
-    fetch(`${NTFY_BASE}/${cmdTopic(adminRoomCode)}`, { method: "POST", body }).catch(() => {});
-  }
 
-  async function pollAdminScoresOnce() {
-    if (!IS_ADMIN || !adminAuthenticated) return;
-    const statusEl = document.getElementById("admin-peer-status");
-    const sinceParam = lastAdminMsgTime > 0 ? String(lastAdminMsgTime) : "12h";
+    const url = MQTT_BROKERS[mqttBrokerIdx % MQTT_BROKERS.length];
+    const clientId = `mcaloo_${IS_ADMIN ? "adm" : "stu"}_${Math.random().toString(16).slice(2, 10)}`;
+
     try {
-      const res = await fetch(`${NTFY_BASE}/${scoreTopic(adminRoomCode)}/json?poll=1&since=${sinceParam}`, { cache: "no-store" });
-      if (!res.ok) return;
-      if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED";
-      const text = await res.text();
-      if (!text.trim()) return;
-      let anyChanged = false;
-      text.trim().split("\n").forEach((line) => {
+      mqttClient = window.mqtt.connect(url, {
+        clientId,
+        clean: true,
+        connectTimeout: 8000,
+        reconnectPeriod: 3000,
+        keepalive: 30
+      });
+
+      mqttClient.on("connect", () => {
+        mqttConnected = true;
+        if (typeof onConnectedCb === "function") onConnectedCb();
+        // Flush any queued messages
+        while (pendingQueue.length > 0) {
+          const item = pendingQueue.shift();
+          try { mqttClient.publish(item.topic, item.body, { qos: 0, retain: item.retain }); } catch (e) {}
+        }
+      });
+
+      mqttClient.on("message", (topic, message) => {
         try {
-          const outer = JSON.parse(line);
-          if (outer && typeof outer.time === "number" && outer.time >= lastAdminMsgTime) {
-            lastAdminMsgTime = outer.time + 1;
-          }
-          if (outer && outer.event === "message" && outer.message) {
-            const payload = JSON.parse(outer.message);
+          const text = message.toString();
+          if (!text) return;
+          const payload = JSON.parse(text);
+          if (IS_ADMIN && adminAuthenticated && topic.includes("/scores/")) {
             const verdict = ingestStudentScore(payload, true);
-            if (verdict.changed) anyChanged = true;
+            if (verdict.changed && state.adminView === "dashboard") updateAdminTableOnly();
             if (!verdict.ok && payload.deviceId) {
               broadcastAdminCommand({ action: "REJECT_DEVICE", targetDevice: payload.deviceId, reason: verdict.reason });
             }
+          } else if (!IS_ADMIN && topic.endsWith("/cmd")) {
+            handleAdminCommandOnStudent(payload);
           }
         } catch (e) {}
       });
-      if (anyChanged && state.adminView === "dashboard") {
-        updateAdminTableOnly();
-      }
-    } catch (e) {
-      if (statusEl) statusEl.textContent = "🟡 RETRYING";
+
+      mqttClient.on("error", () => {
+        mqttConnected = false;
+        mqttBrokerIdx = (mqttBrokerIdx + 1) % MQTT_BROKERS.length;
+        const statusEl = document.getElementById("admin-peer-status");
+        if (IS_ADMIN && statusEl) statusEl.textContent = "🟡 SWITCHING BROKER...";
+      });
+
+      mqttClient.on("offline", () => {
+        mqttConnected = false;
+        const statusEl = document.getElementById("admin-peer-status");
+        if (IS_ADMIN && statusEl) statusEl.textContent = "🟡 RECONNECTING...";
+        if (!IS_ADMIN) setStudentSyncBadge("RECONNECTING...", false);
+      });
+    } catch (e) {}
+  }
+
+  function mqttPublishSafe(topic, obj, retain) {
+    const body = JSON.stringify(obj);
+    if (mqttClient && mqttConnected) {
+      try { mqttClient.publish(topic, body, { qos: 0, retain: Boolean(retain) }); return true; } catch (e) {}
     }
+    pendingQueue.push({ topic, body, retain: Boolean(retain) });
+    return false;
+  }
+
+  function broadcastAdminCommand(cmdObj) {
+    const payload = { ...cmdObj, room: adminRoomCode, ts: Date.now() };
+    if (LOCAL_BC) {
+      try { LOCAL_BC.postMessage({ type: "ADMIN_CMD", payload }); } catch (e) {}
+    }
+    mqttPublishSafe(cmdTopic(adminRoomCode), payload, cmdObj.action === "TIMER_SYNC");
   }
 
   function startAdminListener() {
@@ -217,80 +262,19 @@
     if (codeEl) codeEl.textContent = adminRoomCode;
     if (statusEl) statusEl.textContent = "CONNECTING...";
 
-    if (adminEventSource) { try { adminEventSource.close(); } catch (e) {} adminEventSource = null; }
-    if (adminPollTimer) { clearInterval(adminPollTimer); adminPollTimer = null; }
-    lastAdminMsgTime = 0;
-
-    // 1) Immediate catch-up + gentle 6-second incremental poll (never rate-limited, never wipes DOM)
-    pollAdminScoresOnce();
-    adminPollTimer = setInterval(pollAdminScoresOnce, 6000);
-
-    // 2) Live SSE push stream for instant sub-second arrivals
-    try {
-      adminEventSource = new EventSource(`${NTFY_BASE}/${scoreTopic(adminRoomCode)}/sse`);
-      adminEventSource.onopen = () => { if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED"; };
-      adminEventSource.onmessage = (ev) => {
-        try {
-          const outer = JSON.parse(ev.data);
-          if (outer && typeof outer.time === "number" && outer.time >= lastAdminMsgTime) {
-            lastAdminMsgTime = outer.time + 1;
-          }
-          if (outer && outer.event === "message" && outer.message) {
-            const payload = JSON.parse(outer.message);
-            const verdict = ingestStudentScore(payload, true);
-            if (verdict.changed && state.adminView === "dashboard") updateAdminTableOnly();
-            if (!verdict.ok && payload.deviceId) {
-              broadcastAdminCommand({ action: "REJECT_DEVICE", targetDevice: payload.deviceId, reason: verdict.reason });
-            }
-          }
-        } catch (e) {}
-      };
-    } catch (e) {}
-  }
-
-  async function pollStudentCmdOnce() {
-    if (IS_ADMIN || !state.roomCode) return;
-    const sinceParam = lastCmdTime > 0 ? String(lastCmdTime) : "1h";
-    try {
-      const res = await fetch(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/json?poll=1&since=${sinceParam}`, { cache: "no-store" });
-      if (!res.ok) return;
-      setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
-      const text = await res.text();
-      if (!text.trim()) return;
-      text.trim().split("\n").forEach((line) => {
-        try {
-          const outer = JSON.parse(line);
-          if (outer && typeof outer.time === "number" && outer.time >= lastCmdTime) lastCmdTime = outer.time + 1;
-          if (outer && outer.event === "message" && outer.message) {
-            handleAdminCommandOnStudent(JSON.parse(outer.message));
-          }
-        } catch (e) {}
-      });
-    } catch (e) {}
+    connectMqtt(adminRoomCode, () => {
+      if (statusEl) statusEl.textContent = "🟢 LIVE CONNECTED";
+      mqttClient.subscribe(scoreWildcard(adminRoomCode), { qos: 0 });
+    });
   }
 
   function startStudentCmdListener() {
     if (IS_ADMIN || !state.roomCode) return;
-    if (studentCmdSource) { try { studentCmdSource.close(); } catch (e) {} studentCmdSource = null; }
-    if (studentPollTimer) { clearInterval(studentPollTimer); studentPollTimer = null; }
-    lastCmdTime = 0;
-
-    pollStudentCmdOnce();
-    studentPollTimer = setInterval(pollStudentCmdOnce, 7000);
-
-    try {
-      studentCmdSource = new EventSource(`${NTFY_BASE}/${cmdTopic(state.roomCode)}/sse`);
-      studentCmdSource.onopen = () => setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
-      studentCmdSource.onmessage = (ev) => {
-        try {
-          const outer = JSON.parse(ev.data);
-          if (outer && typeof outer.time === "number" && outer.time >= lastCmdTime) lastCmdTime = outer.time + 1;
-          if (outer && outer.event === "message" && outer.message) {
-            handleAdminCommandOnStudent(JSON.parse(outer.message));
-          }
-        } catch (e) {}
-      };
-    } catch (e) {}
+    setStudentSyncBadge("CONNECTING...", false);
+    connectMqtt(state.roomCode, () => {
+      setStudentSyncBadge(`🟢 CONNECTED (${state.roomCode})`, true);
+      mqttClient.subscribe(cmdTopic(state.roomCode), { qos: 0 });
+    });
   }
 
   function handleAdminCommandOnStudent(cmd) {
@@ -438,16 +422,13 @@
       setStudentSyncBadge("ENTER ROOM CODE", false);
       return;
     }
-    setStudentSyncBadge("SYNCING...", false);
-    fetch(`${NTFY_BASE}/${scoreTopic(state.roomCode)}`, {
-      method: "POST",
-      body: JSON.stringify(payload)
-    })
-      .then((res) => {
-        if (res.ok) setStudentSyncBadge(`🟢 SYNCED (${state.roomCode})`, true);
-        else setStudentSyncBadge("SYNC RETRYING", false);
-      })
-      .catch(() => setStudentSyncBadge("OFFLINE · SAVED", false));
+    const topic = studentScoreTopic(state.roomCode, state.rollNo || state.studentName);
+    const sent = mqttPublishSafe(topic, payload, true);
+    if (sent) setStudentSyncBadge(`🟢 SYNCED (${state.roomCode})`, true);
+    else {
+      setStudentSyncBadge("CONNECTING...", false);
+      if (!mqttClient) startStudentCmdListener();
+    }
   }
 
   function saveStudentLocal() {
@@ -1158,9 +1139,8 @@
           endingTitle: "In Progress", ts: Date.now()
         };
         testP.sig = signPayload(testP, adminRoomCode);
-        fetch(`${NTFY_BASE}/${scoreTopic(adminRoomCode)}`, { method: "POST", body: JSON.stringify(testP) })
-          .then(() => { showToast("🧪 Test packet sent over cloud! Watch table..."); setTimeout(pollAdminScoresOnce, 1200); })
-          .catch(() => showToast("⚠ Network error sending test packet."));
+        const sent = mqttPublishSafe(studentScoreTopic(adminRoomCode, "001"), testP, true);
+        showToast(sent ? "🧪 Test packet sent over Live WebSocket! Watch table..." : "⏳ Connecting to broker — test queued...");
       } else if (act === "csv") {
         const rows = getSortedTop60();
         const header = "Rank,Student,Tasks Done,Net Profit (Rs Cr),Revenue (Rs Cr),Share %,Trust %,IFE,EFE,CPM,Device ID,Ending\n";
