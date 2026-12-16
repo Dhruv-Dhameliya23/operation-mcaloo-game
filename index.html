@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Operation McAloo: 30-Minute Executive War Room & AI Replay</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="mode-pc">
+  <div class="ambient-orb orb-gold" aria-hidden="true"></div>
+  <div class="ambient-orb orb-crimson" aria-hidden="true"></div>
+
+  <!-- ====================================================================
+       PC HOST COMMAND BAR (Hidden automatically on ?mode=projector)
+       ==================================================================== -->
+  <header id="pc-host-bar" class="host-topbar">
+    <div class="brand-group">
+      <span class="brand-pulse"></span>
+      <div>
+        <h1 class="brand-title">Operation McAloo: <span class="text-gold">Executive War Room</span></h1>
+        <p class="brand-sub">30-Min / Act Strategic Management Simulator · AI Causal Replay</p>
+      </div>
+    </div>
+
+    <div class="host-center-controls">
+      <input id="team-name-input" class="team-input" type="text" value="Team Alpha" maxlength="24" aria-label="Team Name" placeholder="Team Name" />
+      <div class="act-nav-pills">
+        <button id="nav-act1" class="act-btn active" data-nav-act="1">ACT I · DAY 1</button>
+        <button id="nav-act2" class="act-btn" data-nav-act="2">ACT II · DAY 2</button>
+        <button id="nav-replay" class="act-btn" data-nav-act="3">AI REPLAY</button>
+      </div>
+    </div>
+
+    <div class="host-right-controls">
+      <div class="timer-widget" title="30-Minute Act Pacing Timer">
+        <span class="timer-dot"></span>
+        <span id="timer-display" class="timer-val">30:00</span>
+        <button id="btn-timer-toggle" class="icon-btn" title="Pause / Resume Timer">⏸</button>
+        <button id="btn-timer-add" class="icon-btn" title="Add 2 Minutes">+2m</button>
+      </div>
+      <button id="btn-host-unlock" class="host-pill-btn" title="PC Host Override: allow jumping to any phase freely">🔓 Host Unlock: OFF</button>
+      <button id="btn-reset-sim" class="host-pill-btn danger" title="Reset entire simulation">↻ Reset</button>
+      <button id="btn-top60-dash" class="host-pill-btn active" title="Open Live Top 60 Classroom Dashboard">🏆 Top 60</button>
+      <button id="btn-launch-screen" class="btn-gold-sm">↗ Big Screen</button>
+    </div>
+  </header>
+
+  <!-- ====================================================================
+       LIVE EXECUTIVE FINANCIAL HUD + PACING STEPPER
+       ==================================================================== -->
+  <section class="hud-strip" aria-label="Live Executive Financial Telemetry">
+    <div class="pacing-box">
+      <span id="pacing-badge" class="pacing-badge">ACT I · PHASE 1 OF 4 • EST. 7 MINS</span>
+      <div id="phase-stepper" class="phase-stepper"></div>
+    </div>
+
+    <div class="kpi-strip">
+      <div class="kpi-cell">
+        <span class="kpi-lbl">CASH RESERVE</span>
+        <span id="kpi-cash" class="kpi-val text-gold">₹25.0 Cr</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-lbl">NET PROFIT</span>
+        <span id="kpi-profit" class="kpi-val text-emerald">₹0.0 Cr</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-lbl">UNIT COST</span>
+        <span id="kpi-unitcost" class="kpi-val text-crimson">₹36</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-lbl">BRAND TRUST</span>
+        <span id="kpi-trust" class="kpi-val">38%</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-lbl">COLD CHAIN</span>
+        <span id="kpi-coldchain" class="kpi-val">15%</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-lbl">MKT SHARE</span>
+        <span id="kpi-share" class="kpi-val">8%</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================================================================
+       MAIN INTERACTIVE SIMULATION STAGE
+       ==================================================================== -->
+  <main id="warroom-stage" class="warroom-stage"></main>
+
+  <!-- Toast feedback notification -->
+  <div id="toast-box" class="toast-box" hidden></div>
+
+  <script src="game-data.js"></script>
+  <script src="ai-replay.js"></script>
+  <script src="game-engine.js"></script>
+</body>
+</html>
